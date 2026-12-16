@@ -38,6 +38,11 @@ data class StudioUiState(
     val showProperties: Boolean = true,
     val showOutput: Boolean = true,
     val logs: List<String> = listOf("[JetStudios] Phase 1 clean-room workspace ready."),
+    // Gizmo mode: 0 = off, 1 = Move, 2 = Scale, 3 = Rotate (engine defaults to Move + snap on)
+    val gizmoMode: Int = 1,
+    val snapEnabled: Boolean = true,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
 )
 
 class StudioViewModel : ViewModel() {
@@ -87,7 +92,15 @@ class StudioViewModel : ViewModel() {
             runCatching { json.decodeFromString<PartInspectorDto>(selectedRaw) }.getOrNull()
         }
 
-        _state.update { it.copy(explorerNodes = nodes, selected = selected) }
+        val flags = NativeBridge.nativeHistoryFlags()
+        _state.update {
+            it.copy(
+                explorerNodes = nodes,
+                selected = selected,
+                canUndo = (flags and 1) != 0,
+                canRedo = (flags and 2) != 0,
+            )
+        }
     }
 
     fun selectInstance(id: String) {
@@ -129,6 +142,43 @@ class StudioViewModel : ViewModel() {
         )
         if (ok) {
             appendLog("[Properties] Updated $name.")
+            refreshFromEngine()
+        }
+    }
+
+    // ----- Gizmos + undo/redo -----
+
+    fun setGizmoMode(mode: Int) {
+        if (!NativeBridge.isLoaded) return
+        NativeBridge.nativeSetGizmoMode(mode)
+        _state.update { it.copy(gizmoMode = mode) }
+    }
+
+    fun toggleSnap() {
+        if (!NativeBridge.isLoaded) return
+        val next = !_state.value.snapEnabled
+        NativeBridge.nativeSetSnap(next)
+        _state.update { it.copy(snapEnabled = next) }
+        appendLog("[Gizmo] Snap ${if (next) "on" else "off"}.")
+    }
+
+    fun onGizmoDragEnd() {
+        appendLog("[Gizmo] Transform applied.")
+        refreshFromEngine()
+    }
+
+    fun undo() {
+        if (!NativeBridge.isLoaded) return
+        if (NativeBridge.nativeUndo()) {
+            appendLog("[Edit] Undo.")
+            refreshFromEngine()
+        }
+    }
+
+    fun redo() {
+        if (!NativeBridge.isLoaded) return
+        if (NativeBridge.nativeRedo()) {
+            appendLog("[Edit] Redo.")
             refreshFromEngine()
         }
     }
