@@ -8,10 +8,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AccountTree
-import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.outlined.ViewInAr
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -21,11 +17,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jetstudios.app.engine.NativeBridge
 import com.jetstudios.app.ui.theme.ObsidianColors
 import kotlinx.coroutines.delay
+
+private const val UI_SCALE = 0.75f // lower = smaller UI
 
 @Composable
 fun StudioWorkspaceScreen(
@@ -34,13 +33,27 @@ fun StudioWorkspaceScreen(
     onOpenPlace: () -> Unit,
     onSavePlace: () -> Unit,
 ) {
+    val base = LocalDensity.current
+    CompositionLocalProvider(LocalDensity provides Density(base.density * UI_SCALE, base.fontScale)) {
+        Workspace(viewModel, onNewPlace, onOpenPlace, onSavePlace)
+    }
+}
+
+@Composable
+private fun Workspace(
+    viewModel: StudioViewModel,
+    onNewPlace: () -> Unit,
+    onOpenPlace: () -> Unit,
+    onSavePlace: () -> Unit,
+) {
     val state by viewModel.state.collectAsState()
     var splash by rememberSaveable { mutableStateOf(true) }
-    var explorerWidth by rememberSaveable { mutableStateOf(215f) }
-    var propsWidth by rememberSaveable { mutableStateOf(245f) }
+    var explorerWidth by rememberSaveable { mutableStateOf(190f) }
+    var propsWidth by rememberSaveable { mutableStateOf(220f) }
     var showScript by rememberSaveable { mutableStateOf(false) }
     var code by rememberSaveable { mutableStateOf("print(\"Hello from JetStudios\")") }
     var filter by rememberSaveable { mutableStateOf("All") }
+    var search by rememberSaveable { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         delay(1200)
@@ -82,15 +95,21 @@ fun StudioWorkspaceScreen(
                         .background(ObsidianColors.Panel)
                         .verticalScroll(rememberScrollState()).padding(8.dp),
                 ) {
-                    Title("EXPLORER")
-                    state.explorerNodes.forEach {
-                        ExplorerRow(it, 0, state.selected?.id, viewModel::selectInstance)
+                    Title("🗂️ EXPLORER")
+                    OutlinedTextField(
+                        search, { search = it },
+                        placeholder = { Text("🔍 Search") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    state.explorerNodes.filter { matches(it, search) }.forEach {
+                        ExplorerRow(it, 0, search, state.selected?.id, viewModel::selectInstance)
                     }
                 }
                 PanelHandle { dx ->
                     explorerWidth = (explorerWidth + dx).coerceAtMost(320f)
                     if (explorerWidth < 120f) {
-                        explorerWidth = 215f
+                        explorerWidth = 190f
                         viewModel.toggleExplorer()
                     }
                 }
@@ -103,30 +122,29 @@ fun StudioWorkspaceScreen(
                     onGizmoDragEnd = viewModel::onGizmoDragEnd,
                 )
                 Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Pill("Move", state.gizmoMode == 1) { viewModel.setGizmoMode(1) }
-                    Pill("Scale", state.gizmoMode == 2) { viewModel.setGizmoMode(2) }
-                    Pill("Rotate", state.gizmoMode == 3) { viewModel.setGizmoMode(3) }
-                    Pill("Off", state.gizmoMode == 0) { viewModel.setGizmoMode(0) }
-                    Pill("Snap", state.snapEnabled) { viewModel.toggleSnap() }
-                    Pill("Undo", enabled = state.canUndo) { viewModel.undo() }
-                    Pill("Redo", enabled = state.canRedo) { viewModel.redo() }
-                    Pill("Script") { showScript = true }
+                    Pill("✥ Move", state.gizmoMode == 1) { viewModel.setGizmoMode(1) }
+                    Pill("⤢ Scale", state.gizmoMode == 2) { viewModel.setGizmoMode(2) }
+                    Pill("🔄 Rotate", state.gizmoMode == 3) { viewModel.setGizmoMode(3) }
+                    Pill("🚫 Off", state.gizmoMode == 0) { viewModel.setGizmoMode(0) }
+                    Pill("🧲 Snap", state.snapEnabled) { viewModel.toggleSnap() }
+                    Pill("↩️", enabled = state.canUndo) { viewModel.undo() }
+                    Pill("↪️", enabled = state.canRedo) { viewModel.redo() }
+                    Pill("📜 Script") { showScript = true }
                 }
-                Column(
-                    Modifier.align(Alignment.BottomStart).padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Pill("Up (+Y)") { if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, 0.65f) }
-                        Pill("Down (-Y)") { if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, -0.65f) }
-                    }
+                Box(Modifier.align(Alignment.BottomStart).padding(10.dp)) {
                     VirtualJoystickOverlay(onMove = { x, y ->
                         if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(x, y, 0f)
                     })
+                }
+                Column(
+                    Modifier.align(Alignment.BottomEnd).padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Pill("⬆️") { if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, 0.65f) }
+                    Pill("⬇️") { if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, -0.65f) }
                 }
                 if (showScript) ScriptEditor(code, { code = it }, { showScript = false })
             }
@@ -135,7 +153,7 @@ fun StudioWorkspaceScreen(
                 PanelHandle { dx ->
                     propsWidth = (propsWidth - dx).coerceAtMost(360f)
                     if (propsWidth < 140f) {
-                        propsWidth = 245f
+                        propsWidth = 220f
                         viewModel.toggleProperties()
                     }
                 }
@@ -144,7 +162,7 @@ fun StudioWorkspaceScreen(
                         .background(ObsidianColors.Panel)
                         .verticalScroll(rememberScrollState()).padding(8.dp),
                 ) {
-                    Title("PROPERTIES")
+                    Title("⚙️ PROPERTIES")
                     val part = state.selected
                     if (part == null) {
                         Text("Select an instance in Explorer.", color = ObsidianColors.TextMuted, fontSize = 12.sp)
@@ -158,8 +176,8 @@ fun StudioWorkspaceScreen(
         if (state.showOutput) {
             HorizontalDivider(color = ObsidianColors.Border)
             Column(
-                Modifier.fillMaxWidth().height(130.dp)
-                    .background(ObsidianColors.Panel).padding(8.dp),
+                Modifier.fillMaxWidth().height(90.dp)
+                    .background(ObsidianColors.Panel).padding(horizontal = 8.dp, vertical = 4.dp),
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("All", "Info", "Warn", "Error").forEach { level ->
@@ -191,12 +209,53 @@ private fun levelOf(line: String) = when {
     else -> "Info"
 }
 
+private fun matches(node: ExplorerNodeDto, query: String): Boolean =
+    node.name.contains(query, ignoreCase = true) || node.children.any { matches(it, query) }
+
+private fun emojiFor(className: String) = when (className) {
+    "Workspace" -> "🌐"
+    "Players" -> "👥"
+    "Lighting" -> "💡"
+    "ReplicatedStorage" -> "📦"
+    "ServerScriptService", "Script" -> "📜"
+    "LocalScript" -> "📃"
+    "ModuleScript" -> "📘"
+    "ServerStorage" -> "🗄️"
+    "StarterGui", "ImageLabel" -> "🖼️"
+    "StarterPack" -> "🎒"
+    "StarterPlayer" -> "🎮"
+    "SoundService" -> "🔊"
+    "Sound" -> "🎵"
+    "Teams" -> "🚩"
+    "Chat", "TextChatService" -> "💬"
+    "Camera" -> "🎥"
+    "Terrain" -> "⛰️"
+    "Part" -> "🧱"
+    "SpawnLocation" -> "🏁"
+    "MeshPart" -> "🔷"
+    "WedgePart", "CornerWedgePart" -> "📐"
+    "Seat", "VehicleSeat" -> "💺"
+    "Model" -> "🧩"
+    "Folder" -> "📁"
+    "Tool" -> "🔧"
+    "Humanoid" -> "🧍"
+    "Decal", "Texture" -> "🎨"
+    "PointLight", "SpotLight", "SurfaceLight" -> "🔦"
+    "ParticleEmitter" -> "✨"
+    "RemoteEvent", "RemoteFunction" -> "⚡"
+    "ScreenGui" -> "🖥️"
+    "Frame" -> "🔲"
+    "TextLabel", "TextBox" -> "🔤"
+    "TextButton", "ImageButton" -> "🔘"
+    else -> "📄"
+}
+
 @Composable
 private fun PanelHandle(onDrag: (Float) -> Unit) {
     val density = LocalDensity.current
     val drag = rememberDraggableState { px -> onDrag(with(density) { px.toDp().value }) }
     Box(
-        Modifier.width(10.dp).fillMaxHeight()
+        Modifier.width(6.dp).fillMaxHeight()
             .background(ObsidianColors.Border)
             .draggable(drag, Orientation.Horizontal),
     )
@@ -218,29 +277,32 @@ private fun Pill(label: String, active: Boolean = false, enabled: Boolean = true
             .background(if (active) ObsidianColors.Accent else Color(0xCC111319), RoundedCornerShape(8.dp))
             .border(1.dp, ObsidianColors.Border, RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 9.dp, vertical = 5.dp),
     )
 }
 
 @Composable
-private fun ExplorerRow(node: ExplorerNodeDto, depth: Int, selectedId: String?, onSelect: (String) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth()
-            .background(if (node.id == selectedId) ObsidianColors.Accent.copy(alpha = 0.24f) else Color.Transparent)
+private fun ExplorerRow(
+    node: ExplorerNodeDto,
+    depth: Int,
+    query: String,
+    selectedId: String?,
+    onSelect: (String) -> Unit,
+) {
+    Text(
+        "${emojiFor(node.className)}  ${node.name}",
+        color = ObsidianColors.TextPrimary,
+        fontSize = 12.sp,
+        modifier = Modifier.fillMaxWidth()
+            .background(
+                if (node.id == selectedId) ObsidianColors.Accent.copy(alpha = 0.24f) else Color.Transparent,
+                RoundedCornerShape(6.dp),
+            )
             .clickable { onSelect(node.id) }
-            .padding(start = (6 + depth * 12).dp, top = 5.dp, bottom = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        val icon = when (node.className) {
-            "Workspace", "DataModel" -> Icons.Outlined.Layers
-            "Part", "SpawnLocation", "WedgePart", "CornerWedgePart", "MeshPart" -> Icons.Outlined.ViewInAr
-            else -> Icons.Outlined.AccountTree
-        }
-        Icon(icon, null, tint = ObsidianColors.TextMuted, modifier = Modifier.size(13.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(node.name, color = ObsidianColors.TextPrimary, fontSize = 12.sp)
-    }
-    node.children.forEach { ExplorerRow(it, depth + 1, selectedId, onSelect) }
+            .padding(start = (6 + depth * 12).dp, top = 4.dp, bottom = 4.dp),
+    )
+    node.children.filter { matches(it, query) }
+        .forEach { ExplorerRow(it, depth + 1, query, selectedId, onSelect) }
 }
 
 @Composable
@@ -267,10 +329,10 @@ private fun Properties(part: PartInspectorDto, viewModel: StudioViewModel) {
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(anchored, { anchored = it })
-        Text("Anchored", color = ObsidianColors.TextPrimary, fontSize = 12.sp)
+        Text("⚓ Anchored", color = ObsidianColors.TextPrimary, fontSize = 12.sp)
     }
 
-    Text("Color", color = ObsidianColors.TextMuted, fontSize = 11.sp)
+    Text("🎨 Color", color = ObsidianColors.TextMuted, fontSize = 11.sp)
     Row(
         Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -308,5 +370,5 @@ private fun Properties(part: PartInspectorDto, viewModel: StudioViewModel) {
             }
         },
         modifier = Modifier.fillMaxWidth(),
-    ) { Text("Apply Changes") }
+    ) { Text("✅ Apply Changes") }
 }
