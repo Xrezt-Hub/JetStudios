@@ -3,13 +3,16 @@ package com.jetstudios.app.ui
 import android.view.Choreographer
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.viewinterop.AndroidView
 import com.jetstudios.app.engine.NativeBridge
@@ -18,6 +21,7 @@ import com.jetstudios.app.engine.NativeBridge
 fun ViewportSurfaceHost(
     modifier: Modifier = Modifier,
     onGpuStatus: (String) -> Unit,
+    onGizmoDragEnd: () -> Unit = {},
 ) {
     val frameCallback = remember {
         object : Choreographer.FrameCallback {
@@ -46,13 +50,58 @@ fun ViewportSurfaceHost(
 
     Box(
         modifier = modifier.pointerInput(Unit) {
-            detectTransformGestures { _, pan, zoom, _ ->
-                if (!NativeBridge.isLoaded) return@detectTransformGestures
-                if (zoom != 1f) {
-                    NativeBridge.nativeCameraZoom((zoom - 1f) * 18f)
-                }
-                if (pan.x != 0f || pan.y != 0f) {
-                    NativeBridge.nativeCameraOrbit(pan.x, pan.y)
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+
+                // Touching a gizmo handle starts a part drag instead of a camera move.
+                val grabbed = NativeBridge.isLoaded &&
+                    NativeBridge.nativeGizmoBegin(down.position.x, down.position.y)
+
+                if (grabbed) {
+                    down.consume()
+                    do {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change != null && change.pressed) {
+                            val d = change.positionChange()
+                            if (d != Offset.Zero) {
+                                NativeBridge.nativeGizmoDrag(d.x, d.y)
+                            }
+                            change.consume()
+                        }
+                    } while (event.changes.any { it.pressed })
+                    NativeBridge.nativeGizmoEnd()
+                    onGizmoDragEnd()
+                } else {
+                    // Camera: one finger orbits, two fingers pinch-zoom (+ orbit).
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        if (NativeBridge.isLoaded) {
+                            if (pressed.size >= 2) {
+                                val a = pressed[0]
+                                val b = pressed[1]
+                                val span = (a.position - b.position).getDistance()
+                                val prev = (a.previousPosition - b.previousPosition).getDistance()
+                                if (prev > 0f && span > 0f) {
+                                    val zoom = span / prev
+                                    if (zoom != 1f) {
+                                        NativeBridge.nativeCameraZoom((zoom - 1f) * 18f)
+                                    }
+                                }
+                                val pan = (a.positionChange() + b.positionChange()) / 2f
+                                if (pan != Offset.Zero) {
+                                    NativeBridge.nativeCameraOrbit(pan.x, pan.y)
+                                }
+                            } else if (pressed.size == 1) {
+                                val pan = pressed[0].positionChange()
+                                if (pan != Offset.Zero) {
+                                    NativeBridge.nativeCameraOrbit(pan.x, pan.y)
+                                }
+                            }
+                        }
+                        event.changes.forEach { if (it.positionChange() != Offset.Zero) it.consume() }
+                    } while (event.changes.any { it.pressed })
                 }
             }
         },
