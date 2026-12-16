@@ -3,6 +3,7 @@ package com.jetstudios.app.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -100,7 +101,29 @@ fun StudioWorkspaceScreen(
                 ViewportSurfaceHost(
                     modifier = Modifier.fillMaxSize(),
                     onGpuStatus = viewModel::onGpuReady,
+                    onGizmoDragEnd = viewModel::onGizmoDragEnd,
                 )
+
+                // Top toolbar: gizmo mode, snap, undo / redo
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ToolPill("Move", active = state.gizmoMode == 1) { viewModel.setGizmoMode(1) }
+                    ToolPill("Scale", active = state.gizmoMode == 2) { viewModel.setGizmoMode(2) }
+                    ToolPill("Rotate", active = state.gizmoMode == 3) { viewModel.setGizmoMode(3) }
+                    ToolPill("Off", active = state.gizmoMode == 0) { viewModel.setGizmoMode(0) }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    ToolPill("Snap", active = state.snapEnabled) { viewModel.toggleSnap() }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    ToolPill("Undo", enabled = state.canUndo) { viewModel.undo() }
+                    ToolPill("Redo", enabled = state.canRedo) { viewModel.redo() }
+                }
 
                 // Bottom-left camera joystick + quick vertical fly controls
                 Column(
@@ -187,6 +210,30 @@ fun StudioWorkspaceScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ToolPill(
+    label: String,
+    active: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val bg = if (active) ObsidianColors.Accent.copy(alpha = 0.85f) else Color(0xCC111319)
+    Box(
+        modifier = Modifier
+            .background(bg, RoundedCornerShape(8.dp))
+            .border(1.dp, ObsidianColors.Border, RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = label,
+            color = if (enabled) ObsidianColors.TextPrimary else ObsidianColors.TextMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+        )
     }
 }
 
@@ -326,14 +373,15 @@ private fun PropertiesPanel(
             return
         }
 
-        var name by remember(selected.id) { mutableStateOf(selected.name) }
-        var px by remember(selected.id) { mutableStateOf(selected.position.getOrElse(0) { 0f }.toString()) }
-        var py by remember(selected.id) { mutableStateOf(selected.position.getOrElse(1) { 0f }.toString()) }
-        var pz by remember(selected.id) { mutableStateOf(selected.position.getOrElse(2) { 0f }.toString()) }
-        var sx by remember(selected.id) { mutableStateOf(selected.size.getOrElse(0) { 4f }.toString()) }
-        var sy by remember(selected.id) { mutableStateOf(selected.size.getOrElse(1) { 4f }.toString()) }
-        var sz by remember(selected.id) { mutableStateOf(selected.size.getOrElse(2) { 4f }.toString()) }
-        var anchored by remember(selected.id) { mutableStateOf(selected.anchored) }
+        // Keyed on the whole selection so the fields refresh after gizmo drags and undo/redo.
+        var name by remember(selected) { mutableStateOf(selected.name) }
+        var px by remember(selected) { mutableStateOf(selected.position.getOrElse(0) { 0f }.toString()) }
+        var py by remember(selected) { mutableStateOf(selected.position.getOrElse(1) { 0f }.toString()) }
+        var pz by remember(selected) { mutableStateOf(selected.position.getOrElse(2) { 0f }.toString()) }
+        var sx by remember(selected) { mutableStateOf(selected.size.getOrElse(0) { 4f }.toString()) }
+        var sy by remember(selected) { mutableStateOf(selected.size.getOrElse(1) { 4f }.toString()) }
+        var sz by remember(selected) { mutableStateOf(selected.size.getOrElse(2) { 4f }.toString()) }
+        var anchored by remember(selected) { mutableStateOf(selected.anchored) }
 
         Box(
             modifier = Modifier
