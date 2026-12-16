@@ -17,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Density
@@ -323,6 +324,8 @@ private fun Drawer(
         Column(
             Modifier.width(width).fillMaxHeight().clip(RoundedCornerShape(10.dp))
                 .background(if (floating) ObsidianColors.Panel.copy(alpha = 0.92f) else ObsidianColors.Panel),
+                // Stops touches from falling through to the viewport underneath.
+                .pointerInput(Unit) {},
         ) {
             Row(
                 Modifier.fillMaxWidth().background(ObsidianColors.Card).padding(start = 10.dp),
