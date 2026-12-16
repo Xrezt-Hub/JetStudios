@@ -60,6 +60,17 @@ class StudioViewModel : ViewModel() {
         refreshFromEngine()
     }
 
+    fun newBaseplate() {
+        if (!NativeBridge.isLoaded) return
+        val emptyDocBytes = "<roblox version=\"4\"><Item class=\"Workspace\"><Properties><string name=\"Name\">Workspace</string></Properties></Item></roblox>".toByteArray()
+        val res = NativeBridge.nativeLoadPlace("Baseplate", emptyDocBytes)
+        if (res == "OK") {
+            _state.update { it.copy(placeTitle = "Baseplate") }
+            appendLog("[Scene] Reset to fresh Baseplate.")
+            refreshFromEngine()
+        }
+    }
+
     fun refreshFromEngine() {
         if (!NativeBridge.isLoaded) {
             appendLog("[Warn] libjetstudios_core.so not loaded (build rust-core with cargo-ndk).")

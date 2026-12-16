@@ -39,6 +39,7 @@ class MainActivity : ComponentActivity() {
             JetStudiosTheme {
                 StudioWorkspaceScreen(
                     viewModel = viewModel,
+                    onNewPlace = { viewModel.newBaseplate() },
                     onOpenPlace = { openPlaceLauncher.launch(arrayOf("*/*")) },
                     onSavePlace = { savePlaceLauncher.launch("${viewModel.state.value.placeTitle}.rbxl") },
                 )
