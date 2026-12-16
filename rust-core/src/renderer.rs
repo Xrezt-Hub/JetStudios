@@ -14,6 +14,13 @@ struct Vertex {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
+struct LineVertex {
+    pos: [f32; 3],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
 struct InstanceRaw {
     model: [[f32; 4]; 4],
     color: [f32; 4],
@@ -88,11 +95,15 @@ pub struct ViewportRenderer {
     config: wgpu::SurfaceConfiguration,
     depth_view: wgpu::TextureView,
     pipeline: wgpu::RenderPipeline,
+    outline_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     num_indices: u32,
+    line_buffer: wgpu::Buffer,
+    line_count: u32,
     pub backend_name: String,
 }
 
@@ -207,6 +218,9 @@ impl ViewportRenderer {
             push_constant_ranges: &[],
         });
 
+        let depth_format = wgpu::TextureFormat::Depth24Plus;
+
+        // --- Main lit-cube pipeline -------------------------------------------------
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Viewport Pipeline"),
             layout: Some(&pipeline_layout),
@@ -233,9 +247,84 @@ impl ViewportRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth24Plus,
+                format: depth_format,
                 depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // --- Selection outline pipeline (inverted hull, front faces culled) ---------
+        let outline_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Selection Outline Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_outline"),
+                buffers: &[vertex_layout(), instance_layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_outline"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Front),
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // --- Grid + axes line pipeline ---------------------------------------------
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Grid Line Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_line"),
+                buffers: &[line_vertex_layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_line"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -256,6 +345,13 @@ impl ViewportRenderer {
             usage: wgpu::BufferUsages::INDEX,
         });
 
+        let line_verts = build_grid_and_axes();
+        let line_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Grid + Axes VB"),
+            contents: bytemuck::cast_slice(&line_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
         Ok(Self {
             surface,
             device,
@@ -263,11 +359,15 @@ impl ViewportRenderer {
             config,
             depth_view,
             pipeline,
+            outline_pipeline,
+            line_pipeline,
             camera_buffer,
             camera_bind_group,
             vertex_buffer,
             index_buffer,
             num_indices: indices.len() as u32,
+            line_buffer,
+            line_count: line_verts.len() as u32,
             backend_name,
         })
     }
@@ -303,6 +403,8 @@ impl ViewportRenderer {
                 _pad: [0.0; 3],
             })
             .collect();
+
+        let has_selection = parts.iter().any(|p| p.selected);
 
         let instance_buffer = if !instances.is_empty() {
             Some(
@@ -363,6 +465,7 @@ impl ViewportRenderer {
                 occlusion_query_set: None,
             });
 
+            // 1) Lit parts
             if let Some(ref ib) = instance_buffer {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
@@ -370,7 +473,23 @@ impl ViewportRenderer {
                 pass.set_vertex_buffer(1, ib.slice(..));
                 pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..self.num_indices, 0, 0..instances.len() as u32);
+
+                // 2) Selection outline (only if something is selected)
+                if has_selection {
+                    pass.set_pipeline(&self.outline_pipeline);
+                    pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, ib.slice(..));
+                    pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.num_indices, 0, 0..instances.len() as u32);
+                }
             }
+
+            // 3) Ground grid + XYZ axes (drawn last, depth-tested, no depth write)
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.line_buffer.slice(..));
+            pass.draw(0..self.line_count, 0..1);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -416,6 +535,25 @@ fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+fn line_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<LineVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    }
+}
+
 fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
     use std::mem::size_of;
     wgpu::VertexBufferLayout {
@@ -454,6 +592,48 @@ fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
             },
         ],
     }
+}
+
+/// Ground grid on y = 0 (minor line every 4 studs, brighter major line every 16)
+/// plus colored X (red), Y (green) and Z (blue) axis lines through the origin.
+fn build_grid_and_axes() -> Vec<LineVertex> {
+    const HALF_CELLS: i32 = 64; // 64 cells * 4 studs = 256 studs each way
+    const CELL: f32 = 4.0;
+    let extent = HALF_CELLS as f32 * CELL;
+
+    let minor = [0.55, 0.62, 0.72, 0.10];
+    let major = [0.62, 0.72, 0.86, 0.24];
+
+    let mut v: Vec<LineVertex> = Vec::new();
+    let mut push = |a: [f32; 3], b: [f32; 3], c: [f32; 4]| {
+        v.push(LineVertex { pos: a, color: c });
+        v.push(LineVertex { pos: b, color: c });
+    };
+
+    for i in -HALF_CELLS..=HALF_CELLS {
+        if i == 0 {
+            continue; // the axes are drawn separately below
+        }
+        let p = i as f32 * CELL;
+        let c = if i % 4 == 0 { major } else { minor };
+        push([p, 0.0, -extent], [p, 0.0, extent], c); // line parallel to Z
+        push([-extent, 0.0, p], [extent, 0.0, p], c); // line parallel to X
+    }
+
+    // Axes: positive side bright, negative side dim
+    let x_pos = [0.95, 0.25, 0.25, 0.95];
+    let x_neg = [0.95, 0.25, 0.25, 0.35];
+    let z_pos = [0.25, 0.45, 1.00, 0.95];
+    let z_neg = [0.25, 0.45, 1.00, 0.35];
+    let y_pos = [0.30, 0.90, 0.35, 0.95];
+
+    push([0.0, 0.0, 0.0], [extent, 0.0, 0.0], x_pos);
+    push([-extent, 0.0, 0.0], [0.0, 0.0, 0.0], x_neg);
+    push([0.0, 0.0, 0.0], [0.0, 0.0, extent], z_pos);
+    push([0.0, 0.0, -extent], [0.0, 0.0, 0.0], z_neg);
+    push([0.0, 0.0, 0.0], [0.0, 64.0, 0.0], y_pos);
+
+    v
 }
 
 fn unit_cube_geometry() -> (Vec<Vertex>, Vec<u16>) {
