@@ -1,57 +1,31 @@
 package com.jetstudios.app.ui
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountTree
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Cube
-import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.outlined.Terminal
-import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material.icons.outlined.ViewInAr
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jetstudios.app.engine.NativeBridge
 import com.jetstudios.app.ui.theme.ObsidianColors
+import kotlinx.coroutines.delay
 
 @Composable
 fun StudioWorkspaceScreen(
@@ -61,12 +35,31 @@ fun StudioWorkspaceScreen(
     onSavePlace: () -> Unit,
 ) {
     val state by viewModel.state.collectAsState()
+    var splash by rememberSaveable { mutableStateOf(true) }
+    var explorerWidth by rememberSaveable { mutableStateOf(215f) }
+    var propsWidth by rememberSaveable { mutableStateOf(245f) }
+    var showScript by rememberSaveable { mutableStateOf(false) }
+    var code by rememberSaveable { mutableStateOf("print(\"Hello from JetStudios\")") }
+    var filter by rememberSaveable { mutableStateOf("All") }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ObsidianColors.Canvas),
-    ) {
+    LaunchedEffect(Unit) {
+        delay(1200)
+        splash = false
+    }
+    if (splash) {
+        Column(
+            Modifier.fillMaxSize().background(ObsidianColors.Canvas),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            JetStudiosLogoMark(size = 88.dp)
+            Spacer(Modifier.height(12.dp))
+            Text("JetStudios", color = ObsidianColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        }
+        return
+    }
+
+    Column(Modifier.fillMaxSize().background(ObsidianColors.Canvas)) {
         StudioBrandHeader(
             placeTitle = state.placeTitle,
             gpuBackend = state.gpuBackend,
@@ -81,128 +74,107 @@ fun StudioWorkspaceScreen(
             showProperties = state.showProperties,
             showOutput = state.showOutput,
         )
-        HorizontalDivider(color = ObsidianColors.Border)
 
-        Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        Row(Modifier.weight(1f).fillMaxWidth()) {
             if (state.showExplorer) {
-                ExplorerPanel(
-                    nodes = state.explorerNodes,
-                    selectedId = state.selected?.id,
-                    onSelect = viewModel::selectInstance,
-                    modifier = Modifier
-                        .width(215.dp)
-                        .fillMaxHeight()
+                Column(
+                    Modifier.width(explorerWidth.dp).fillMaxHeight()
                         .background(ObsidianColors.Panel)
-                        .border(1.dp, ObsidianColors.Border),
-                )
+                        .verticalScroll(rememberScrollState()).padding(8.dp),
+                ) {
+                    Title("EXPLORER")
+                    state.explorerNodes.forEach {
+                        ExplorerRow(it, 0, state.selected?.id, viewModel::selectInstance)
+                    }
+                }
+                PanelHandle { dx ->
+                    explorerWidth = (explorerWidth + dx).coerceAtMost(320f)
+                    if (explorerWidth < 120f) {
+                        explorerWidth = 215f
+                        viewModel.toggleExplorer()
+                    }
+                }
             }
 
-            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            Box(Modifier.weight(1f).fillMaxHeight()) {
                 ViewportSurfaceHost(
                     modifier = Modifier.fillMaxSize(),
                     onGpuStatus = viewModel::onGpuReady,
                     onGizmoDragEnd = viewModel::onGizmoDragEnd,
                 )
-
-                // Top toolbar: gizmo mode, snap, undo / redo
                 Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(10.dp),
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(10.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ToolPill("Move", active = state.gizmoMode == 1) { viewModel.setGizmoMode(1) }
-                    ToolPill("Scale", active = state.gizmoMode == 2) { viewModel.setGizmoMode(2) }
-                    ToolPill("Rotate", active = state.gizmoMode == 3) { viewModel.setGizmoMode(3) }
-                    ToolPill("Off", active = state.gizmoMode == 0) { viewModel.setGizmoMode(0) }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    ToolPill("Snap", active = state.snapEnabled) { viewModel.toggleSnap() }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    ToolPill("Undo", enabled = state.canUndo) { viewModel.undo() }
-                    ToolPill("Redo", enabled = state.canRedo) { viewModel.redo() }
+                    Pill("Move", state.gizmoMode == 1) { viewModel.setGizmoMode(1) }
+                    Pill("Scale", state.gizmoMode == 2) { viewModel.setGizmoMode(2) }
+                    Pill("Rotate", state.gizmoMode == 3) { viewModel.setGizmoMode(3) }
+                    Pill("Off", state.gizmoMode == 0) { viewModel.setGizmoMode(0) }
+                    Pill("Snap", state.snapEnabled) { viewModel.toggleSnap() }
+                    Pill("Undo", enabled = state.canUndo) { viewModel.undo() }
+                    Pill("Redo", enabled = state.canRedo) { viewModel.redo() }
+                    Pill("Script") { showScript = true }
                 }
-
-                // Bottom-left camera joystick + quick vertical fly controls
                 Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(14.dp),
+                    Modifier.align(Alignment.BottomStart).padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        VerticalStepButton("Up (+Y)") {
-                            if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, 0.65f)
-                        }
-                        VerticalStepButton("Down (-Y)") {
-                            if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, -0.65f)
-                        }
+                        Pill("Up (+Y)") { if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, 0.65f) }
+                        Pill("Down (-Y)") { if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, -0.65f) }
                     }
-                    VirtualJoystickOverlay(
-                        onMove = { sx, fy ->
-                            if (NativeBridge.isLoaded) {
-                                NativeBridge.nativeCameraMove(sx, fy, 0f)
-                            }
-                        },
-                    )
+                    VirtualJoystickOverlay(onMove = { x, y ->
+                        if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(x, y, 0f)
+                    })
                 }
+                if (showScript) ScriptEditor(code, { code = it }, { showScript = false })
             }
 
             if (state.showProperties) {
-                PropertiesPanel(
-                    selected = state.selected,
-                    onApply = viewModel::updateSelected,
-                    modifier = Modifier
-                        .width(245.dp)
-                        .fillMaxHeight()
+                PanelHandle { dx ->
+                    propsWidth = (propsWidth - dx).coerceAtMost(360f)
+                    if (propsWidth < 140f) {
+                        propsWidth = 245f
+                        viewModel.toggleProperties()
+                    }
+                }
+                Column(
+                    Modifier.width(propsWidth.dp).fillMaxHeight()
                         .background(ObsidianColors.Panel)
-                        .border(1.dp, ObsidianColors.Border),
-                )
+                        .verticalScroll(rememberScrollState()).padding(8.dp),
+                ) {
+                    Title("PROPERTIES")
+                    val part = state.selected
+                    if (part == null) {
+                        Text("Select an instance in Explorer.", color = ObsidianColors.TextMuted, fontSize = 12.sp)
+                    } else {
+                        Properties(part, viewModel)
+                    }
+                }
             }
         }
 
         if (state.showOutput) {
             HorizontalDivider(color = ObsidianColors.Border)
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(96.dp)
-                    .background(ObsidianColors.Panel)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                Modifier.fillMaxWidth().height(130.dp)
+                    .background(ObsidianColors.Panel).padding(8.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Terminal,
-                        contentDescription = null,
-                        tint = ObsidianColors.Accent,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "OUTPUT CONSOLE",
-                        color = ObsidianColors.TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(modifier = Modifier.weight(1f))
-                    Text(
-                        text = "${state.logs.size} lines",
-                        color = ObsidianColors.TextMuted,
-                        fontSize = 10.5.sp,
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("All", "Info", "Warn", "Error").forEach { level ->
+                        Pill(level, filter == level) { filter = level }
+                    }
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(state.logs) { line ->
+                LazyColumn(Modifier.fillMaxSize()) {
+                    items(state.logs.filter { filter == "All" || levelOf(it) == filter }) { line ->
                         Text(
-                            text = line,
-                            color = ObsidianColors.TextPrimary,
+                            line,
+                            color = when (levelOf(line)) {
+                                "Error" -> Color(0xFFFF6B6B)
+                                "Warn" -> Color(0xFFFFC857)
+                                else -> ObsidianColors.TextPrimary
+                            },
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                         )
@@ -213,231 +185,128 @@ fun StudioWorkspaceScreen(
     }
 }
 
+private fun levelOf(line: String) = when {
+    line.startsWith("[Error]") || line.contains("ERR:") -> "Error"
+    line.startsWith("[Warn]") -> "Warn"
+    else -> "Info"
+}
+
 @Composable
-private fun ToolPill(
-    label: String,
-    active: Boolean = false,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    val bg = if (active) ObsidianColors.Accent.copy(alpha = 0.85f) else Color(0xCC111319)
+private fun PanelHandle(onDrag: (Float) -> Unit) {
+    val density = LocalDensity.current
+    val drag = rememberDraggableState { px -> onDrag(with(density) { px.toDp().value }) }
     Box(
+        Modifier.width(10.dp).fillMaxHeight()
+            .background(ObsidianColors.Border)
+            .draggable(drag, Orientation.Horizontal),
+    )
+}
+
+@Composable
+private fun Title(text: String) {
+    Text(text, color = ObsidianColors.TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun Pill(label: String, active: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+    Text(
+        label,
+        color = if (enabled) ObsidianColors.TextPrimary else ObsidianColors.TextMuted,
+        fontSize = 11.sp,
         modifier = Modifier
-            .background(bg, RoundedCornerShape(8.dp))
+            .background(if (active) ObsidianColors.Accent else Color(0xCC111319), RoundedCornerShape(8.dp))
             .border(1.dp, ObsidianColors.Border, RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
-    ) {
-        Text(
-            text = label,
-            color = if (enabled) ObsidianColors.TextPrimary else ObsidianColors.TextMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-        )
-    }
+    )
 }
 
 @Composable
-private fun VerticalStepButton(label: String, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .background(Color(0xCC111319), RoundedCornerShape(8.dp))
-            .border(1.dp, ObsidianColors.Border, RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+private fun ExplorerRow(node: ExplorerNodeDto, depth: Int, selectedId: String?, onSelect: (String) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .background(if (node.id == selectedId) ObsidianColors.Accent.copy(alpha = 0.24f) else Color.Transparent)
+            .clickable { onSelect(node.id) }
+            .padding(start = (6 + depth * 12).dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = label,
-            color = ObsidianColors.TextPrimary,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.Medium,
-        )
-    }
-}
-
-@Composable
-private fun ExplorerPanel(
-    nodes: List<ExplorerNodeDto>,
-    selectedId: String?,
-    onSelect: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(modifier = modifier.padding(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                imageVector = Icons.Outlined.AccountTree,
-                contentDescription = null,
-                tint = ObsidianColors.Accent,
-                modifier = Modifier.size(14.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = "EXPLORER",
-                color = ObsidianColors.TextMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-            )
+        val icon = when (node.className) {
+            "Workspace", "DataModel" -> Icons.Outlined.Layers
+            "Part", "SpawnLocation", "WedgePart", "CornerWedgePart", "MeshPart" -> Icons.Outlined.ViewInAr
+            else -> Icons.Outlined.AccountTree
         }
-        Spacer(modifier = Modifier.height(6.dp))
-        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-            nodes.forEach { node ->
-                ExplorerRow(node = node, depth = 0, selectedId = selectedId, onSelect = onSelect)
+        Icon(icon, null, tint = ObsidianColors.TextMuted, modifier = Modifier.size(13.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(node.name, color = ObsidianColors.TextPrimary, fontSize = 12.sp)
+    }
+    node.children.forEach { ExplorerRow(it, depth + 1, selectedId, onSelect) }
+}
+
+@Composable
+private fun Properties(part: PartInspectorDto, viewModel: StudioViewModel) {
+    var name by remember(part) { mutableStateOf(part.name) }
+    val pos = remember(part) { List(3) { mutableStateOf(part.position.getOrElse(it) { 0f }.toString()) } }
+    val size = remember(part) { List(3) { mutableStateOf(part.size.getOrElse(it) { 4f }.toString()) } }
+    var anchored by remember(part) { mutableStateOf(part.anchored) }
+    var hex by remember(part) {
+        mutableStateOf(
+            List(3) { (part.color.getOrElse(it) { 0.64f } * 255).toInt().coerceIn(0, 255) }
+                .joinToString("") { "%02X".format(it) },
+        )
+    }
+
+    OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
+    listOf("Position" to pos, "Size" to size).forEach { (label, values) ->
+        Text("$label (X, Y, Z)", color = ObsidianColors.TextMuted, fontSize = 11.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            values.forEach { v ->
+                OutlinedTextField(v.value, { v.value = it }, singleLine = true, modifier = Modifier.weight(1f))
             }
         }
     }
-}
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(anchored, { anchored = it })
+        Text("Anchored", color = ObsidianColors.TextPrimary, fontSize = 12.sp)
+    }
 
-private fun classIcon(className: String): ImageVector = when (className) {
-    "Workspace", "DataModel" -> Icons.Outlined.Layers
-    "Part", "SpawnLocation", "WedgePart", "CornerWedgePart", "MeshPart" -> Icons.Outlined.Cube
-    else -> Icons.Outlined.AccountTree
-}
-
-@Composable
-private fun ExplorerRow(
-    node: ExplorerNodeDto,
-    depth: Int,
-    selectedId: String?,
-    onSelect: (String) -> Unit,
-) {
-    val isSelected = node.id == selectedId
+    Text("Color", color = ObsidianColors.TextMuted, fontSize = 11.sp)
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(
-                if (isSelected) ObsidianColors.Accent.copy(alpha = 0.24f) else Color.Transparent,
-                RoundedCornerShape(6.dp),
-            )
-            .clickable { onSelect(node.id) }
-            .padding(start = (6 + depth * 12).dp, top = 5.dp, bottom = 5.dp, end = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(
-            imageVector = classIcon(node.className),
-            contentDescription = null,
-            tint = if (isSelected) ObsidianColors.Accent else ObsidianColors.TextMuted,
-            modifier = Modifier.size(13.dp),
-        )
-        Spacer(modifier = Modifier.width(6.dp))
-        Text(
-            text = node.name,
-            color = if (isSelected) Color.White else ObsidianColors.TextPrimary,
-            fontSize = 12.sp,
-            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        Text(
-            text = node.className,
-            color = ObsidianColors.TextMuted,
-            fontSize = 10.sp,
-        )
-    }
-    node.children.forEach { child ->
-        ExplorerRow(node = child, depth = depth + 1, selectedId = selectedId, onSelect = onSelect)
-    }
-}
-
-@Composable
-private fun PropertiesPanel(
-    selected: PartInspectorDto?,
-    onApply: (String, Triple<Float, Float, Float>, Triple<Float, Float, Float>, Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier
-            .padding(8.dp)
-            .verticalScroll(rememberScrollState()),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                imageVector = Icons.Outlined.Tune,
-                contentDescription = null,
-                tint = ObsidianColors.Accent,
-                modifier = Modifier.size(14.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = "PROPERTIES",
-                color = ObsidianColors.TextMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-            )
-        }
-        Spacer(modifier = Modifier.height(8.dp))
-        if (selected == null) {
-            Text(
-                text = "Select an instance in Explorer to inspect its properties.",
-                color = ObsidianColors.TextMuted,
-                fontSize = 12.sp,
-            )
-            return
-        }
-
-        // Keyed on the whole selection so the fields refresh after gizmo drags and undo/redo.
-        var name by remember(selected) { mutableStateOf(selected.name) }
-        var px by remember(selected) { mutableStateOf(selected.position.getOrElse(0) { 0f }.toString()) }
-        var py by remember(selected) { mutableStateOf(selected.position.getOrElse(1) { 0f }.toString()) }
-        var pz by remember(selected) { mutableStateOf(selected.position.getOrElse(2) { 0f }.toString()) }
-        var sx by remember(selected) { mutableStateOf(selected.size.getOrElse(0) { 4f }.toString()) }
-        var sy by remember(selected) { mutableStateOf(selected.size.getOrElse(1) { 4f }.toString()) }
-        var sz by remember(selected) { mutableStateOf(selected.size.getOrElse(2) { 4f }.toString()) }
-        var anchored by remember(selected) { mutableStateOf(selected.anchored) }
-
-        Box(
-            modifier = Modifier
-                .background(ObsidianColors.Card, RoundedCornerShape(6.dp))
-                .border(1.dp, ObsidianColors.Border, RoundedCornerShape(6.dp))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        ) {
-            Text(text = selected.className, color = ObsidianColors.Accent, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-        }
-        Spacer(modifier = Modifier.height(8.dp))
-
-        OutlinedTextField(
-            value = name,
-            onValueChange = { name = it },
-            label = { Text("Name", fontSize = 11.sp) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-
-        Text("Position (X, Y, Z)", color = ObsidianColors.TextMuted, fontSize = 11.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            OutlinedTextField(value = px, onValueChange = { px = it }, singleLine = true, modifier = Modifier.weight(1f))
-            OutlinedTextField(value = py, onValueChange = { py = it }, singleLine = true, modifier = Modifier.weight(1f))
-            OutlinedTextField(value = pz, onValueChange = { pz = it }, singleLine = true, modifier = Modifier.weight(1f))
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-
-        Text("Size (X, Y, Z)", color = ObsidianColors.TextMuted, fontSize = 11.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            OutlinedTextField(value = sx, onValueChange = { sx = it }, singleLine = true, modifier = Modifier.weight(1f))
-            OutlinedTextField(value = sy, onValueChange = { sy = it }, singleLine = true, modifier = Modifier.weight(1f))
-            OutlinedTextField(value = sz, onValueChange = { sz = it }, singleLine = true, modifier = Modifier.weight(1f))
-        }
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = anchored, onCheckedChange = { anchored = it })
-            Text("Anchored", color = ObsidianColors.TextPrimary, fontSize = 12.sp)
-        }
-
-        Button(
-            onClick = {
-                onApply(
-                    name,
-                    Triple(px.toFloatOrNull() ?: 0f, py.toFloatOrNull() ?: 0f, pz.toFloatOrNull() ?: 0f),
-                    Triple(sx.toFloatOrNull() ?: 4f, sy.toFloatOrNull() ?: 4f, sz.toFloatOrNull() ?: 4f),
-                    anchored,
+        listOf("A3ABB8", "E74C3C", "F39C12", "F1C40F", "2ECC71", "3498DB", "9B59B6", "FFFFFF", "222222")
+            .forEach { swatch ->
+                Box(
+                    Modifier.size(28.dp)
+                        .background(Color(0xFF000000 or swatch.toLong(16)), RoundedCornerShape(14.dp))
+                        .border(1.dp, ObsidianColors.Border, RoundedCornerShape(14.dp))
+                        .clickable { hex = swatch },
                 )
-            },
-            colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Accent),
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Icon(imageVector = Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Apply Changes", fontSize = 12.sp)
-        }
+            }
     }
+    OutlinedTextField(hex, { hex = it.take(6) }, label = { Text("Hex") }, singleLine = true)
+
+    Button(
+        onClick = {
+            val rgb = hex.takeIf { it.length == 6 }?.toIntOrNull(16)
+            fun channel(i: Int, shift: Int) =
+                rgb?.let { ((it shr shift) and 255) / 255f } ?: part.color.getOrElse(i) { 0.64f }
+            fun num(s: MutableState<String>, fallback: Float) = s.value.toFloatOrNull() ?: fallback
+            if (NativeBridge.isLoaded) {
+                val ok = NativeBridge.nativeUpdateSelected(
+                    name = name,
+                    px = num(pos[0], 0f), py = num(pos[1], 0f), pz = num(pos[2], 0f),
+                    sx = num(size[0], 4f), sy = num(size[1], 4f), sz = num(size[2], 4f),
+                    cr = channel(0, 16), cg = channel(1, 8), cb = channel(2, 0),
+                    anchored = anchored,
+                )
+                if (ok) {
+                    viewModel.appendLog("[Properties] Updated $name.")
+                    viewModel.refreshFromEngine()
+                }
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) { Text("Apply Changes") }
 }
