@@ -29,11 +29,11 @@ jobs:
           targets: aarch64-linux-android
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: cargo install cargo-ndk --version 4.1.2 --locked
 
       - name: Build Rust JNI library (arm64-v8a)
         working-directory: rust-core
-        run: cargo ndk -t arm64-v8a -p 26 -o ../app/src/main/jniLibs build --release
+        run: cargo ndk -t arm64-v8a --platform 26 -o ../app/src/main/jniLibs build --release
 
       - name: Setup Gradle & Build Debug APK
         uses: gradle/actions/setup-gradle@v4
