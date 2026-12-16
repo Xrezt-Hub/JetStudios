@@ -45,4 +45,16 @@ object NativeBridge {
 
     external fun nativeLoadPlace(title: String, bytes: ByteArray): String
     external fun nativeSavePlace(xml: Boolean): ByteArray
+
+    // Gizmos: mode 0 = off, 1 = Move, 2 = Scale, 3 = Rotate
+    external fun nativeSetGizmoMode(mode: Int)
+    external fun nativeSetSnap(enabled: Boolean)
+    external fun nativeGizmoBegin(x: Float, y: Float): Boolean
+    external fun nativeGizmoDrag(dx: Float, dy: Float)
+    external fun nativeGizmoEnd()
+
+    // Undo / redo. Flags: bit 0 = can undo, bit 1 = can redo
+    external fun nativeUndo(): Boolean
+    external fun nativeRedo(): Boolean
+    external fun nativeHistoryFlags(): Int
 }
