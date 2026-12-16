@@ -323,7 +323,7 @@ private fun Drawer(
         if (!isLeft) handle()
         Column(
             Modifier.width(width).fillMaxHeight().clip(RoundedCornerShape(10.dp))
-                .background(if (floating) ObsidianColors.Panel.copy(alpha = 0.92f) else ObsidianColors.Panel),
+                .background(if (floating) ObsidianColors.Panel.copy(alpha = 0.92f) else ObsidianColors.Panel)
                 // Stops touches from falling through to the viewport underneath.
                 .pointerInput(Unit) {},
         ) {
