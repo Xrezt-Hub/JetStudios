@@ -1,12 +1,18 @@
 //! Clean-room `.rbxl` / `.rbxlx` scene document backed by `rbx_dom_weak` (MIT).
 
 use glam::{Mat3, Mat4, Vec3};
-use rbx_dom_weak::types::{CFrame, Color3, Matrix3, Ref, Variant, Vector3};
+use rbx_dom_weak::types::{CFrame, Color3, Enum, Matrix3, Ref, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde::Serialize;
 use std::io::Cursor;
 
 const HISTORY_LIMIT: usize = 100;
+/// Hidden folder that holds deleted instances so that undo can bring them back.
+const TRASH_NAME: &str = "__JetStudiosTrash";
+
+/// Editor material index -> Roblox `Enum.Material` value.
+/// 0 Smooth = SmoothPlastic, 1 Studded = Plastic, 2 Metallic = Metal, 3 Matte = Fabric.
+pub const MATERIALS: [u32; 4] = [272, 256, 1088, 1312];
 
 #[derive(Clone, Debug)]
 pub struct RenderPart {
@@ -15,6 +21,7 @@ pub struct RenderPart {
     pub transform: Mat4,
     pub size: Vec3,
     pub color: [f32; 4],
+    pub material: u32,
     pub selected: bool,
 }
 
@@ -35,6 +42,8 @@ pub struct PartInspector {
     pub size: [f32; 3],
     pub color: [f32; 3],
     pub anchored: bool,
+    pub material: u32,
+    pub is_part: bool,
 }
 
 /// Full editable state of one part, used for undo/redo and gizmo drags.
@@ -46,6 +55,7 @@ pub struct PartState {
     pub size: [f32; 3],
     pub color: [f32; 3],
     pub anchored: bool,
+    pub material: u32,
 }
 
 impl PartState {
@@ -55,6 +65,7 @@ impl PartState {
             || self.size != o.size
             || self.color != o.color
             || self.anchored != o.anchored
+            || self.material != o.material
             || !same_orientation(&self.orientation, &o.orientation)
     }
 }
@@ -66,10 +77,10 @@ fn same_orientation(a: &Matrix3, b: &Matrix3) -> bool {
     close(&a.x, &b.x) && close(&a.y, &b.y) && close(&a.z, &b.z)
 }
 
-struct HistoryEntry {
-    target: Ref,
-    before: PartState,
-    after: PartState,
+enum HistoryEntry {
+    Edit { target: Ref, before: Box<PartState>, after: Box<PartState> },
+    Create { target: Ref, parent: Ref },
+    Delete { target: Ref, parent: Ref },
 }
 
 pub struct PlaceDocument {
@@ -79,76 +90,61 @@ pub struct PlaceDocument {
     pub dirty: bool,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
+    trash: Option<Ref>,
 }
 
 impl PlaceDocument {
-    /// Creates a clean default Baseplate place in memory.
-    pub fn default_baseplate() -> Self {
+    /// A place with every standard service and an empty Workspace.
+    pub fn empty() -> Self {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel").with_name("JetStudios Place"));
         let root = dom.root_ref();
-
-        let workspace = dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
-        let _lighting = dom.insert(root, InstanceBuilder::new("Lighting").with_name("Lighting"));
-        let _rep = dom.insert(
-            root,
-            InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"),
-        );
-        let _sss = dom.insert(
-            root,
-            InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"),
-        );
-        let _sg = dom.insert(
-            root,
-            InstanceBuilder::new("StarterGui").with_name("StarterGui"),
-        );
-
-        let baseplate = dom.insert(
-            workspace,
-            InstanceBuilder::new("Part")
-                .with_name("Baseplate")
-                .with_property("Size", Vector3::new(256.0, 8.0, 256.0))
-                .with_property(
-                    "CFrame",
-                    CFrame::new(Vector3::new(0.0, -4.0, 0.0), Matrix3::identity()),
-                )
-                .with_property("Color", Color3::new(0.24, 0.27, 0.32))
-                .with_property("Anchored", true),
-        );
-
-        let _spawn = dom.insert(
-            workspace,
-            InstanceBuilder::new("SpawnLocation")
-                .with_name("SpawnLocation")
-                .with_property("Size", Vector3::new(12.0, 1.0, 12.0))
-                .with_property(
-                    "CFrame",
-                    CFrame::new(Vector3::new(0.0, 0.5, 0.0), Matrix3::identity()),
-                )
-                .with_property("Color", Color3::new(0.68, 0.72, 0.78))
-                .with_property("Anchored", true),
-        );
-
-        let _accent = dom.insert(
-            workspace,
-            InstanceBuilder::new("Part")
-                .with_name("JetBlock")
-                .with_property("Size", Vector3::new(6.0, 6.0, 6.0))
-                .with_property(
-                    "CFrame",
-                    CFrame::new(Vector3::new(10.0, 3.0, -6.0), Matrix3::identity()),
-                )
-                .with_property("Color", Color3::new(0.20, 0.55, 0.96))
-                .with_property("Anchored", true),
-        );
-
+        for service in [
+            "Workspace", "Players", "Lighting", "MaterialService", "ReplicatedFirst",
+            "ReplicatedStorage", "ServerScriptService", "ServerStorage", "StarterGui",
+            "StarterPack", "StarterPlayer", "Teams", "SoundService", "TextChatService",
+        ] {
+            dom.insert(root, InstanceBuilder::new(service).with_name(service));
+        }
         Self {
             dom,
             title: "Baseplate".to_string(),
-            selected: Some(baseplate),
+            selected: None,
             dirty: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            trash: None,
         }
+    }
+
+    /// The default Baseplate place.
+    pub fn default_baseplate() -> Self {
+        crate::templates::build("baseplate")
+    }
+
+    /// Adds a template part to Workspace (no undo entry).
+    pub(crate) fn add_part(&mut self, name: &str, pos: [f32; 3], size: [f32; 3], color: [f32; 3], material: u32) {
+        self.add_instance("Part", name, pos, size, color, material);
+    }
+
+    pub(crate) fn add_spawn(&mut self, pos: [f32; 3], size: [f32; 3], color: [f32; 3]) {
+        self.add_instance("SpawnLocation", "SpawnLocation", pos, size, color, 256);
+    }
+
+    fn add_instance(&mut self, class: &str, name: &str, pos: [f32; 3], size: [f32; 3], color: [f32; 3], material: u32) {
+        let workspace = self.service("Workspace").unwrap_or_else(|| self.dom.root_ref());
+        self.dom.insert(
+            workspace,
+            InstanceBuilder::new(class)
+                .with_name(name)
+                .with_property("Size", Vector3::new(size[0], size[1], size[2]))
+                .with_property(
+                    "CFrame",
+                    CFrame::new(Vector3::new(pos[0], pos[1], pos[2]), Matrix3::identity()),
+                )
+                .with_property("Color", Color3::new(color[0], color[1], color[2]))
+                .with_property("Material", Enum::from_u32(material))
+                .with_property("Anchored", true),
+        );
     }
 
     /// Decodes a binary `.rbxl` or XML `.rbxlx` buffer into a `PlaceDocument`.
@@ -168,12 +164,20 @@ impl PlaceDocument {
             dirty: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            trash: None,
         })
     }
 
     /// Encodes the current document to `.rbxl` (binary) or `.rbxlx` (XML).
     pub fn to_bytes(&self, xml: bool) -> Result<Vec<u8>, String> {
-        let root_children = self.dom.root().children().to_vec();
+        let root_children: Vec<Ref> = self
+            .dom
+            .root()
+            .children()
+            .iter()
+            .copied()
+            .filter(|&r| Some(r) != self.trash)
+            .collect();
         let mut out = Vec::new();
         if xml {
             rbx_xml::to_writer_default(&mut out, &self.dom, &root_children)
@@ -210,6 +214,7 @@ impl PlaceDocument {
         );
         self.selected = Some(new_ref);
         self.dirty = true;
+        self.push_history(HistoryEntry::Create { target: new_ref, parent: workspace });
         ref_to_id(new_ref)
     }
 
@@ -242,6 +247,7 @@ impl PlaceDocument {
             size: [size.x, size.y, size.z],
             color: [color[0], color[1], color[2]],
             anchored,
+            material: extract_material(inst),
         })
     }
 
@@ -249,6 +255,14 @@ impl PlaceDocument {
     pub fn apply_state(&mut self, r: Ref, s: &PartState) -> bool {
         let Some(inst) = self.dom.get_by_ref_mut(r) else { return false };
         inst.name = s.name.clone();
+        if !is_renderable_part(&inst.class) {
+            self.dirty = true;
+            return true;
+        }
+        inst.properties.insert(
+            "Material".into(),
+            Variant::Enum(Enum::from_u32(s.material)),
+        );
         inst.properties.insert(
             "CFrame".into(),
             Variant::CFrame(CFrame::new(
@@ -283,11 +297,15 @@ impl PlaceDocument {
         if !before.differs_from(&after) {
             return;
         }
-        self.undo_stack.push(HistoryEntry {
+        self.push_history(HistoryEntry::Edit {
             target,
-            before,
-            after,
+            before: Box::new(before),
+            after: Box::new(after),
         });
+    }
+
+    fn push_history(&mut self, entry: HistoryEntry) {
+        self.undo_stack.push(entry);
         if self.undo_stack.len() > HISTORY_LIMIT {
             self.undo_stack.remove(0);
         }
@@ -296,24 +314,208 @@ impl PlaceDocument {
 
     pub fn undo(&mut self) -> bool {
         let Some(entry) = self.undo_stack.pop() else { return false };
-        if self.apply_state(entry.target, &entry.before) {
-            self.selected = Some(entry.target);
-            self.redo_stack.push(entry);
-            true
-        } else {
-            false
+        match &entry {
+            HistoryEntry::Edit { target, before, .. } => {
+                self.apply_state(*target, before);
+                self.selected = Some(*target);
+            }
+            HistoryEntry::Create { target, .. } => self.move_to_trash(*target),
+            HistoryEntry::Delete { target, parent } => self.restore(*target, *parent),
         }
+        self.redo_stack.push(entry);
+        true
     }
 
     pub fn redo(&mut self) -> bool {
         let Some(entry) = self.redo_stack.pop() else { return false };
-        if self.apply_state(entry.target, &entry.after) {
-            self.selected = Some(entry.target);
-            self.undo_stack.push(entry);
-            true
-        } else {
-            false
+        match &entry {
+            HistoryEntry::Edit { target, after, .. } => {
+                self.apply_state(*target, after);
+                self.selected = Some(*target);
+            }
+            HistoryEntry::Create { target, parent } => self.restore(*target, *parent),
+            HistoryEntry::Delete { target, .. } => self.move_to_trash(*target),
         }
+        self.undo_stack.push(entry);
+        true
+    }
+
+    fn move_to_trash(&mut self, target: Ref) {
+        let trash = match self.trash {
+            Some(t) => t,
+            None => {
+                let root = self.dom.root_ref();
+                let t = self
+                    .dom
+                    .insert(root, InstanceBuilder::new("Folder").with_name(TRASH_NAME));
+                self.trash = Some(t);
+                t
+            }
+        };
+        self.dom.transfer_within(target, trash);
+        self.selected = None;
+        self.dirty = true;
+    }
+
+    fn restore(&mut self, target: Ref, parent: Ref) {
+        self.dom.transfer_within(target, parent);
+        self.selected = Some(target);
+        self.dirty = true;
+    }
+
+    /// The selected instance, if it is something the user may delete or copy (not a service).
+    fn selected_child(&self) -> Option<(Ref, Ref)> {
+        let r = self.selected?;
+        let parent = self.dom.get_by_ref(r)?.parent();
+        (parent != self.dom.root_ref() && Some(parent) != self.trash).then_some((r, parent))
+    }
+
+    pub fn delete_selected(&mut self) -> bool {
+        let Some((target, parent)) = self.selected_child() else { return false };
+        self.move_to_trash(target);
+        self.push_history(HistoryEntry::Delete { target, parent });
+        true
+    }
+
+    pub fn duplicate_selected(&mut self) -> bool {
+        let Some((source, parent)) = self.selected_child() else { return false };
+        let Some(builder) = self.clone_builder(source) else { return false };
+        let copy = self.dom.insert(parent, builder);
+        // Offset the copy so it does not hide inside the original.
+        if let Some(mut state) = self.capture_state(copy) {
+            if self.selected_is_part() {
+                state.position[0] += state.size[0];
+                self.apply_state(copy, &state);
+            }
+        }
+        self.selected = Some(copy);
+        self.dirty = true;
+        self.push_history(HistoryEntry::Create { target: copy, parent });
+        true
+    }
+
+    fn clone_builder(&self, r: Ref) -> Option<InstanceBuilder> {
+        let inst = self.dom.get_by_ref(r)?;
+        let mut builder = InstanceBuilder::new(inst.class.as_str()).with_name(inst.name.as_str());
+        for (key, value) in &inst.properties {
+            if matches!(value, Variant::UniqueId(_) | Variant::Ref(_)) {
+                continue;
+            }
+            builder = builder.with_property(key.as_str(), value.clone());
+        }
+        for &child in inst.children() {
+            if let Some(c) = self.clone_builder(child) {
+                builder = builder.with_child(c);
+            }
+        }
+        Some(builder)
+    }
+
+    fn selected_is_part(&self) -> bool {
+        self.selected
+            .and_then(|r| self.dom.get_by_ref(r))
+            .is_some_and(|i| is_renderable_part(&i.class))
+    }
+
+    // ----- Tap to select -----
+
+    /// Selects the nearest part hit by a world-space ray. A miss clears the selection.
+    pub fn pick(&mut self, origin: Vec3, dir: Vec3) -> bool {
+        let mut best: Option<(f32, Ref)> = None;
+        for part in self.collect_render_parts() {
+            let inv = part.transform.inverse();
+            let o = inv.transform_point3(origin);
+            let d = inv.transform_vector3(dir);
+            if let Some(t) = ray_unit_cube(o, d) {
+                if best.map_or(true, |(bt, _)| t < bt) {
+                    if let Some(r) = self.find_ref_by_id(self.dom.root_ref(), &part.id) {
+                        best = Some((t, r));
+                    }
+                }
+            }
+        }
+        self.selected = best.map(|(_, r)| r);
+        self.selected.is_some()
+    }
+
+    // ----- Scripts -----
+
+    /// Creates a script inside the selected container, or ServerScriptService.
+    pub fn create_script(&mut self, class: &str) -> String {
+        let class = match class {
+            "LocalScript" => "LocalScript",
+            "ModuleScript" => "ModuleScript",
+            _ => "Script",
+        };
+        let parent = self
+            .selected
+            .filter(|&r| {
+                self.dom.get_by_ref(r).is_some_and(|i| {
+                    matches!(
+                        i.class.as_str(),
+                        "ServerScriptService" | "ReplicatedStorage" | "Folder" | "Model" | "Part" | "StarterGui"
+                    )
+                })
+            })
+            .or_else(|| self.service("ServerScriptService"))
+            .unwrap_or_else(|| self.dom.root_ref());
+        let new_ref = self.dom.insert(
+            parent,
+            InstanceBuilder::new(class)
+                .with_name(class)
+                .with_property("Source", Variant::String("print(\"Hello world!\")\n".to_string())),
+        );
+        self.selected = Some(new_ref);
+        self.dirty = true;
+        self.push_history(HistoryEntry::Create { target: new_ref, parent });
+        ref_to_id(new_ref)
+    }
+
+    fn service(&self, class: &str) -> Option<Ref> {
+        self.dom
+            .root()
+            .children()
+            .iter()
+            .copied()
+            .find(|&r| self.dom.get_by_ref(r).is_some_and(|i| i.class == class))
+    }
+
+    pub fn script_source(&self, id: &str) -> Option<String> {
+        let r = self.find_ref_by_id(self.dom.root_ref(), id)?;
+        match self.dom.get_by_ref(r)?.properties.get("Source") {
+            Some(Variant::String(s)) => Some(s.clone()),
+            _ => Some(String::new()),
+        }
+    }
+
+    pub fn set_script_source(&mut self, id: &str, source: String) -> bool {
+        let Some(r) = self.find_ref_by_id(self.dom.root_ref(), id) else { return false };
+        let Some(inst) = self.dom.get_by_ref_mut(r) else { return false };
+        if !is_script(&inst.class) {
+            return false;
+        }
+        inst.properties.insert("Source".into(), Variant::String(source));
+        self.dirty = true;
+        true
+    }
+
+    /// Name and source of every runnable (non-module) script outside the trash.
+    pub fn runnable_scripts(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.dom.root_ref()];
+        while let Some(r) = stack.pop() {
+            if Some(r) == self.trash {
+                continue;
+            }
+            let Some(inst) = self.dom.get_by_ref(r) else { continue };
+            if inst.class == "Script" || inst.class == "LocalScript" {
+                if let Some(Variant::String(s)) = inst.properties.get("Source") {
+                    out.push((inst.name.clone(), s.clone()));
+                }
+            }
+            stack.extend(inst.children().iter().rev().copied());
+        }
+        out
     }
 
     pub fn can_undo(&self) -> bool {
@@ -341,6 +543,7 @@ impl PlaceDocument {
         size: [f32; 3],
         color: [f32; 3],
         anchored: bool,
+        material: u32,
     ) -> bool {
         let Some(r) = self.selected else { return false };
         let Some(before) = self.capture_state(r) else { return false };
@@ -358,6 +561,7 @@ impl PlaceDocument {
             color[2].clamp(0.0, 1.0),
         ];
         after.anchored = anchored;
+        after.material = material;
         if !self.apply_state(r, &after) {
             return false;
         }
@@ -370,6 +574,7 @@ impl PlaceDocument {
             .root()
             .children()
             .iter()
+            .filter(|&&r| Some(r) != self.trash)
             .filter_map(|&r| self.build_node(r))
             .collect()
     }
@@ -389,6 +594,8 @@ impl PlaceDocument {
             size: [size.x, size.y, size.z],
             color: [color[0], color[1], color[2]],
             anchored,
+            material: extract_material(inst),
+            is_part: is_renderable_part(&inst.class),
         })
     }
 
@@ -399,6 +606,9 @@ impl PlaceDocument {
     }
 
     fn walk_parts(&self, current: Ref, out: &mut Vec<RenderPart>) {
+        if Some(current) == self.trash {
+            return;
+        }
         let Some(inst) = self.dom.get_by_ref(current) else { return };
         if is_renderable_part(&inst.class) {
             let (pos, rot) = extract_cframe(inst);
@@ -413,6 +623,7 @@ impl PlaceDocument {
                 transform,
                 size,
                 color,
+                material: extract_material(inst),
                 selected: self.selected == Some(current),
             });
         }
@@ -447,6 +658,35 @@ impl PlaceDocument {
         }
         None
     }
+}
+
+fn is_script(class: &str) -> bool {
+    matches!(class, "Script" | "LocalScript" | "ModuleScript")
+}
+
+fn extract_material(inst: &rbx_dom_weak::Instance) -> u32 {
+    match inst.properties.get("Material") {
+        Some(Variant::Enum(e)) => e.to_u32(),
+        _ => 256, // Plastic, the Roblox default
+    }
+}
+
+/// Slab test against the unit cube centred on the origin. Returns the ray parameter.
+fn ray_unit_cube(o: Vec3, d: Vec3) -> Option<f32> {
+    let (mut near, mut far) = (f32::MIN, f32::MAX);
+    for i in 0..3 {
+        if d[i].abs() < 1e-8 {
+            if o[i].abs() > 0.5 {
+                return None;
+            }
+            continue;
+        }
+        let a = (-0.5 - o[i]) / d[i];
+        let b = (0.5 - o[i]) / d[i];
+        near = near.max(a.min(b));
+        far = far.min(a.max(b));
+    }
+    (near <= far && far > 0.0).then_some(if near > 0.0 { near } else { far })
 }
 
 fn ref_to_id(r: Ref) -> String {
@@ -514,5 +754,65 @@ fn extract_color(inst: &rbx_dom_weak::Instance) -> [f32; 4] {
             1.0,
         ],
         _ => [0.64, 0.67, 0.72, 1.0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count(doc: &PlaceDocument) -> usize {
+        doc.collect_render_parts().len()
+    }
+
+    #[test]
+    fn insert_delete_duplicate_are_undoable() {
+        let mut doc = PlaceDocument::default_baseplate();
+        let start = count(&doc);
+        doc.insert_part("A", Vec3::new(0.0, 10.0, 0.0));
+        assert_eq!(count(&doc), start + 1);
+        assert!(doc.undo());
+        assert_eq!(count(&doc), start);
+        assert!(doc.redo());
+        assert!(doc.duplicate_selected());
+        assert_eq!(count(&doc), start + 2);
+        assert!(doc.delete_selected());
+        assert_eq!(count(&doc), start + 1);
+        assert!(doc.undo());
+        assert_eq!(count(&doc), start + 2);
+    }
+
+    #[test]
+    fn services_cannot_be_deleted() {
+        let mut doc = PlaceDocument::default_baseplate();
+        doc.selected = doc.service("Workspace");
+        assert!(!doc.delete_selected());
+    }
+
+    #[test]
+    fn pick_hits_the_top_part() {
+        let mut doc = PlaceDocument::default_baseplate();
+        doc.insert_part("Top", Vec3::new(40.0, 10.0, 40.0));
+        doc.selected = None;
+        assert!(doc.pick(Vec3::new(40.0, 50.0, 40.0), Vec3::NEG_Y));
+        assert_eq!(doc.selected_inspector().unwrap().name, "Top");
+        assert!(!doc.pick(Vec3::new(40.0, 50.0, 40.0), Vec3::Y));
+    }
+
+    #[test]
+    fn every_template_survives_save_and_load() {
+        for id in crate::templates::IDS {
+            let mut doc = crate::templates::build(id);
+            let script = doc.create_script("Script");
+            assert!(doc.set_script_source(&script, "print(1)".into()));
+            doc.insert_part("Gone", Vec3::ZERO);
+            assert!(doc.delete_selected());
+            for xml in [false, true] {
+                let bytes = doc.to_bytes(xml).unwrap();
+                let back = PlaceDocument::from_bytes(id.to_string(), &bytes).unwrap();
+                assert_eq!(count(&back), count(&doc), "{id}");
+                assert!(back.runnable_scripts().iter().any(|(_, s)| s == "print(1)"), "{id}");
+            }
+        }
     }
 }

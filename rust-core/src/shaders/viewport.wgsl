@@ -22,6 +22,7 @@ struct InstanceIn {
     @location(5) model_3: vec4<f32>,
     @location(6) color: vec4<f32>,
     @location(7) selected: f32,
+    @location(8) material: f32,
 };
 
 struct VertexOut {
@@ -30,6 +31,7 @@ struct VertexOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     @location(3) selected: f32,
+    @location(4) material: f32,
 };
 
 @vertex
@@ -44,6 +46,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
     out.world_normal = normalize(normal_mat * v.normal);
     out.color = inst.color;
     out.selected = inst.selected;
+    out.material = inst.material;
     return out;
 }
 
@@ -53,19 +56,33 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let l = normalize(u_cam.sun_dir.xyz);
     let ndotl = max(dot(n, l), 0.0);
 
-    // Subtle procedural studio stud/grid lines on horizontal top surfaces
+    // 0 = Smooth, 1 = Studded, 2 = Metallic, 3 = Matte
     var base_rgb = in.color.rgb;
-    if (n.y > 0.85) {
-        let gx = abs(fract(in.world_pos.x * 0.25) - 0.5);
-        let gz = abs(fract(in.world_pos.z * 0.25) - 0.5);
-        if (gx > 0.485 || gz > 0.485) {
-            base_rgb = base_rgb * 0.86;
+    if (in.material > 0.5 && in.material < 1.5 && n.y > 0.85) {
+        // One round stud per stud of surface, faded out in the distance.
+        let cell = fract(in.world_pos.xz) - vec2<f32>(0.5, 0.5);
+        let near = 1.0 - clamp((length(in.world_pos - u_cam.camera_pos.xyz) - 40.0) / 80.0, 0.0, 1.0);
+        let r = length(cell);
+        if (r < 0.30) {
+            base_rgb = base_rgb * (1.0 + 0.14 * near);
+        } else if (r < 0.37) {
+            base_rgb = base_rgb * (1.0 - 0.22 * near);
         }
     }
 
-    let ambient = vec3<f32>(0.24, 0.27, 0.34);
-    let diffuse = vec3<f32>(0.95, 0.94, 0.90) * ndotl * 0.82;
+    let ambient = vec3<f32>(0.36, 0.39, 0.46);
+    var diffuse = vec3<f32>(0.95, 0.94, 0.90) * ndotl * 0.75;
+    if (in.material > 2.5) {
+        diffuse = vec3<f32>(0.75, 0.75, 0.73) * (0.25 + ndotl * 0.45);
+    }
     var lit = base_rgb * (ambient + diffuse);
+
+    if (in.material > 1.5 && in.material < 2.5) {
+        let view_dir = normalize(u_cam.camera_pos.xyz - in.world_pos);
+        let spec = pow(max(dot(n, normalize(l + view_dir)), 0.0), 40.0);
+        let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0);
+        lit = lit * 0.72 + vec3<f32>(spec * 0.9) + base_rgb * rim * 0.5;
+    }
 
     // Selection tint highlight
     if (in.selected > 0.5) {
@@ -74,8 +91,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // Gentle distance fog into obsidian sky horizon
     let dist = length(in.world_pos - u_cam.camera_pos.xyz);
-    let fog = clamp((dist - 120.0) / 360.0, 0.0, 1.0);
-    let sky = vec3<f32>(0.08, 0.11, 0.17);
+    let fog = clamp((dist - 140.0) / 420.0, 0.0, 1.0);
+    let sky = vec3<f32>(0.23, 0.48, 0.66);
     let final_rgb = mix(lit, sky, fog);
 
     return vec4<f32>(final_rgb, in.color.a);

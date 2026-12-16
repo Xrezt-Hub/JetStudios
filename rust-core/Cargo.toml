@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 bytemuck = { version = "1.21", features = ["derive"] }
 glam = "0.29"
 log = "0.4"
+mlua = { version = "0.10", features = ["luau"] }
 pollster = "0.4"
 raw-window-handle = "0.6"
 rbx_binary = "0.7"

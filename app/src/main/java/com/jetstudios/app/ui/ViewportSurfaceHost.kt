@@ -22,6 +22,7 @@ fun ViewportSurfaceHost(
     modifier: Modifier = Modifier,
     onGpuStatus: (String) -> Unit,
     onGizmoDragEnd: () -> Unit = {},
+    onTap: (Float, Float) -> Unit = { _, _ -> },
 ) {
     val frameCallback = remember {
         object : Choreographer.FrameCallback {
@@ -74,9 +75,18 @@ fun ViewportSurfaceHost(
                     onGizmoDragEnd()
                 } else {
                     // Camera: one finger orbits, two fingers pinch-zoom (+ orbit).
+                    // A short touch that barely moves selects what is under it.
+                    var travel = 0f
+                    var fingers = 1
+                    var lastTime = down.uptimeMillis
                     do {
                         val event = awaitPointerEvent()
                         val pressed = event.changes.filter { it.pressed }
+                        fingers = maxOf(fingers, pressed.size)
+                        event.changes.firstOrNull { it.id == down.id }?.let {
+                            travel += it.positionChange().getDistance()
+                            lastTime = it.uptimeMillis
+                        }
                         if (NativeBridge.isLoaded) {
                             if (pressed.size >= 2) {
                                 val a = pressed[0]
@@ -102,6 +112,9 @@ fun ViewportSurfaceHost(
                         }
                         event.changes.forEach { if (it.positionChange() != Offset.Zero) it.consume() }
                     } while (event.changes.any { it.pressed })
+                    if (fingers == 1 && travel < viewConfiguration.touchSlop && lastTime - down.uptimeMillis < 300) {
+                        onTap(down.position.x, down.position.y)
+                    }
                 }
             }
         },

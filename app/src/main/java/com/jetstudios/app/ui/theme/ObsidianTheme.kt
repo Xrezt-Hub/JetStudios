@@ -6,13 +6,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 object ObsidianColors {
-    val Canvas = Color(0xFF07080B)
-    val Panel = Color(0xFF111319)
-    val Card = Color(0xFF171A23)
-    val Border = Color(0xFF252A37)
-    val Accent = Color(0xFF2F7CF6)
-    val TextPrimary = Color(0xFFF2F5FA)
-    val TextMuted = Color(0xFF9AA4B6)
+    val Canvas = Color(0xFF08080A)
+    val Panel = Color(0xFF0D0E12)
+    val Card = Color(0xFF15161C)
+    val Border = Color(0xFF23252D)
+    val Selected = Color(0xFF1E2130)
+    val Accent = Color(0xFF6C7BE0)
+    val TextPrimary = Color(0xFFF1F2F6)
+    val TextMuted = Color(0xFF8A8D99)
     val Success = Color(0xFF42C774)
     val Danger = Color(0xFFE05263)
 }
@@ -26,6 +27,7 @@ private val JetDarkScheme = darkColorScheme(
     onSurface = ObsidianColors.TextPrimary,
     surfaceVariant = ObsidianColors.Card,
     onSurfaceVariant = ObsidianColors.TextMuted,
+    surfaceContainer = ObsidianColors.Card,
     outline = ObsidianColors.Border,
     error = ObsidianColors.Danger,
 )

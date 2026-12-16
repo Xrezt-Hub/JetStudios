@@ -41,6 +41,7 @@ object NativeBridge {
         cg: Float,
         cb: Float,
         anchored: Boolean,
+        material: Int,
     ): Boolean
 
     external fun nativeLoadPlace(title: String, bytes: ByteArray): String
@@ -57,4 +58,21 @@ object NativeBridge {
     external fun nativeUndo(): Boolean
     external fun nativeRedo(): Boolean
     external fun nativeHistoryFlags(): Int
+
+    // Scene editing
+    external fun nativeNewFromTemplate(id: String)
+    external fun nativeDeleteSelected(): Boolean
+    external fun nativeDuplicateSelected(): Boolean
+    external fun nativePick(x: Float, y: Float): Boolean
+    external fun nativeDragReadout(): String
+    external fun nativeSetSnapSteps(moveStuds: Float, rotateDegrees: Float)
+    external fun nativeSceneInfo(): String
+    external fun nativeSetView(yaw: Float, pitch: Float)
+
+    // Scripts
+    external fun nativeCreateScript(className: String): String
+    external fun nativeGetScriptSource(id: String): String
+    external fun nativeSetScriptSource(id: String, source: String): Boolean
+    external fun nativeRunLuau(source: String): String
+    external fun nativeRunAllScripts(): String
 }

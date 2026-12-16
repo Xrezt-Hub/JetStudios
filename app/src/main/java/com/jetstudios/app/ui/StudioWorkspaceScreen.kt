@@ -1,5 +1,6 @@
 package com.jetstudios.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -7,17 +8,19 @@ import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jetstudios.app.engine.NativeBridge
@@ -29,175 +32,352 @@ private const val UI_SCALE = 0.75f // lower = smaller UI
 @Composable
 fun StudioWorkspaceScreen(
     viewModel: StudioViewModel,
-    onNewPlace: () -> Unit,
     onOpenPlace: () -> Unit,
-    onSavePlace: () -> Unit,
+    onSavePlace: (xml: Boolean) -> Unit,
+    onOpenRecent: (RecentFile) -> Unit,
 ) {
     val base = LocalDensity.current
     CompositionLocalProvider(LocalDensity provides Density(base.density * UI_SCALE, base.fontScale)) {
-        Workspace(viewModel, onNewPlace, onOpenPlace, onSavePlace)
+        val state by viewModel.state.collectAsState()
+        if (state.screen == Screen.Home) {
+            HomeScreen(state.recent, state.error, viewModel::newFromTemplate, onOpenPlace, onOpenRecent)
+        } else {
+            BackHandler { viewModel.showHome() }
+            Editor(viewModel, state, onOpenPlace, onSavePlace)
+        }
     }
 }
 
 @Composable
-private fun Workspace(
+private fun Editor(
     viewModel: StudioViewModel,
-    onNewPlace: () -> Unit,
+    state: StudioUiState,
     onOpenPlace: () -> Unit,
-    onSavePlace: () -> Unit,
+    onSavePlace: (Boolean) -> Unit,
 ) {
-    val state by viewModel.state.collectAsState()
-    var splash by rememberSaveable { mutableStateOf(true) }
-    var explorerWidth by rememberSaveable { mutableStateOf(190f) }
-    var propsWidth by rememberSaveable { mutableStateOf(220f) }
-    var showScript by rememberSaveable { mutableStateOf(false) }
-    var code by rememberSaveable { mutableStateOf("print(\"Hello from JetStudios\")") }
-    var filter by rememberSaveable { mutableStateOf("All") }
-    var search by rememberSaveable { mutableStateOf("") }
+    var tab by rememberSaveable { mutableStateOf("Home") }
+    var ribbonOpen by rememberSaveable { mutableStateOf(true) }
+    var explorer by rememberSaveable { mutableStateOf(true) }
+    var properties by rememberSaveable { mutableStateOf(false) }
+    var output by rememberSaveable { mutableStateOf(false) }
+    var floating by rememberSaveable { mutableStateOf(false) }
+    var explorerWidth by rememberSaveable { mutableStateOf(230f) }
+    var propsWidth by rememberSaveable { mutableStateOf(240f) }
+    var moveStep by rememberSaveable { mutableStateOf("1") }
+    var rotateStep by rememberSaveable { mutableStateOf("15") }
 
+    // Camera position, part count and the live drag value come from the engine.
+    var info by remember { mutableStateOf(listOf(0f, 0f, 0f, 0f, 0f, 0f)) }
+    var readout by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
-        delay(1200)
-        splash = false
-    }
-    if (splash) {
-        Column(
-            Modifier.fillMaxSize().background(ObsidianColors.Canvas),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            JetStudiosLogoMark(size = 88.dp)
-            Spacer(Modifier.height(12.dp))
-            Text("JetStudios", color = ObsidianColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        while (true) {
+            if (NativeBridge.isLoaded) {
+                info = NativeBridge.nativeSceneInfo().split(",").map { it.toFloatOrNull() ?: 0f }
+                readout = NativeBridge.nativeDragReadout()
+            }
+            delay(100)
         }
-        return
+    }
+
+    val selected = state.selected
+    val isPart = selected?.isPart == true
+    val muted = ObsidianColors.TextPrimary
+
+    fun editSelected(change: (PartInspectorDto) -> PartInspectorDto) {
+        if (selected != null) viewModel.applyPart(change(selected))
+    }
+
+    val insertPart = Action("Part", Glyph.Cube, Color(0xFFB58CF0)) { viewModel.insertPart() }
+    val newScript = Action("Script", Glyph.Script, Color(0xFFC3E06A)) { viewModel.newScript("Script") }
+    val duplicate = Action("Duplicate", Glyph.Copy, enabled = selected != null) { viewModel.duplicate() }
+    val delete = Action("Delete", Glyph.Trash, ObsidianColors.Danger, enabled = selected != null) { viewModel.delete() }
+    val undo = Action("Undo", Glyph.Undo, enabled = state.canUndo) { viewModel.undo() }
+    val redo = Action("Redo", Glyph.Redo, enabled = state.canRedo) { viewModel.redo() }
+    val runAll = Action("Run", Glyph.Play, ObsidianColors.Success) {
+        output = true
+        viewModel.runAllScripts()
+    }
+    val explorerToggle = Action("Explorer", Glyph.Explorer, active = explorer) { explorer = !explorer }
+    val propsToggle = Action("Properties", Glyph.Sliders, active = properties) { properties = !properties }
+    val outputToggle = Action("Output", Glyph.Terminal, active = output) { output = !output }
+    val tools = listOf("Select" to Glyph.Cursor, "Move" to Glyph.Move, "Scale" to Glyph.Scale, "Rotate" to Glyph.Rotate)
+        .mapIndexed { mode, (label, glyph) ->
+            Action(label, glyph, active = state.gizmoMode == mode) { viewModel.setGizmoMode(mode) }
+        }
+
+    val material = Materials.indexOfFirst { it.second == selected?.material }
+    val colorIndex = Swatches.indexOf(selected?.let { p -> rgbOf(p.color).joinToString("") { "%02X".format(it) } })
+    val look = listOf(
+        Action(Materials.getOrNull(material)?.first ?: "Material", Glyph.Stripes, muted, enabled = isPart) {
+            editSelected { it.copy(material = Materials[(material + 1) % Materials.size].second) }
+        },
+        Action("Color", Glyph.Palette, muted, enabled = isPart) {
+            val next = Swatches[(colorIndex + 1) % Swatches.size]
+            editSelected { it.copy(color = next.chunked(2).map { c -> c.toInt(16) / 255f }) }
+        },
+        Action("Anchor", Glyph.Anchor, muted, active = isPart && selected?.anchored == true, enabled = isPart) {
+            editSelected { it.copy(anchored = !it.anchored) }
+        },
+    )
+
+    val ribbon = when (tab) {
+        "Model" -> listOf(tools, listOf(duplicate, delete), look)
+        "Script" -> listOf(
+            listOf(
+                newScript,
+                Action("Local", Glyph.Script, Color(0xFF5B9DF9)) { viewModel.newScript("LocalScript") },
+                Action("Module", Glyph.Module, Color(0xFFB58CF0)) { viewModel.newScript("ModuleScript") },
+            ),
+            listOf(runAll, outputToggle),
+        )
+        else -> listOf(tools, listOf(insertPart, newScript), look, listOf(explorerToggle, propsToggle, outputToggle))
     }
 
     Column(Modifier.fillMaxSize().background(ObsidianColors.Canvas)) {
-        StudioBrandHeader(
+        StudioHeader(
             placeTitle = state.placeTitle,
-            gpuBackend = state.gpuBackend,
-            onNewPlace = onNewPlace,
-            onOpenPlace = onOpenPlace,
-            onSavePlace = onSavePlace,
-            onInsertPart = viewModel::insertPart,
-            onToggleExplorer = viewModel::toggleExplorer,
-            onToggleProperties = viewModel::toggleProperties,
-            onToggleOutput = viewModel::toggleOutput,
-            showExplorer = state.showExplorer,
-            showProperties = state.showProperties,
-            showOutput = state.showOutput,
+            menus = listOf(
+                "File" to listOf(
+                    Action("Home", Glyph.Home) { viewModel.showHome() },
+                    Action("Open…", Glyph.Folder) { onOpenPlace() },
+                    Action("Save as .rbxl", Glyph.Download) { onSavePlace(false) },
+                    Action("Save as .rbxlx", Glyph.Download) { onSavePlace(true) },
+                ),
+                "Edit" to listOf(undo, redo, duplicate, delete),
+                "View" to listOf(explorerToggle, propsToggle, outputToggle),
+            ),
+            quick = listOf(runAll, undo, redo, duplicate, delete),
+            tabs = listOf("Home", "Model", "Script"),
+            tab = tab,
+            onTab = {
+                tab = it
+                ribbonOpen = true
+            },
+            ribbonOpen = ribbonOpen,
+            onToggleRibbon = { ribbonOpen = !ribbonOpen },
+            ribbonLead = {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    SnapRow(Glyph.Move, moveStep, "studs", state.snapEnabled, viewModel::toggleSnap) {
+                        moveStep = it
+                        viewModel.setSnapSteps(moveStep, rotateStep)
+                    }
+                    SnapRow(Glyph.Rotate, rotateStep, "°", state.snapEnabled, viewModel::toggleSnap) {
+                        rotateStep = it
+                        viewModel.setSnapSteps(moveStep, rotateStep)
+                    }
+                }
+            },
+            ribbon = ribbon,
         )
 
-        Row(Modifier.weight(1f).fillMaxWidth()) {
-            if (state.showExplorer) {
-                Column(
-                    Modifier.width(explorerWidth.dp).fillMaxHeight()
-                        .background(ObsidianColors.Panel)
-                        .verticalScroll(rememberScrollState()).padding(8.dp),
-                ) {
-                    Title("🗂️ EXPLORER")
-                    OutlinedTextField(
-                        search, { search = it },
-                        placeholder = { Text("🔍 Search") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    state.explorerNodes.filter { matches(it, search) }.forEach {
-                        ExplorerRow(it, 0, search, state.selected?.id, viewModel::selectInstance)
-                    }
-                }
-                PanelHandle { dx ->
-                    explorerWidth = (explorerWidth + dx).coerceAtMost(320f)
-                    if (explorerWidth < 120f) {
-                        explorerWidth = 190f
-                        viewModel.toggleExplorer()
-                    }
-                }
-            }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            // Docked panels take space beside the viewport; floating ones sit on top of it.
+            val left = if (explorer && !floating) explorerWidth.dp + 6.dp else 0.dp
+            val right = if (properties && !floating) propsWidth.dp + 6.dp else 0.dp
 
-            Box(Modifier.weight(1f).fillMaxHeight()) {
+            Box(Modifier.fillMaxSize().padding(start = left, end = right)) {
                 ViewportSurfaceHost(
                     modifier = Modifier.fillMaxSize(),
                     onGpuStatus = viewModel::onGpuReady,
                     onGizmoDragEnd = viewModel::onGizmoDragEnd,
+                    onTap = viewModel::tapSelect,
                 )
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Pill("✥ Move", state.gizmoMode == 1) { viewModel.setGizmoMode(1) }
-                    Pill("⤢ Scale", state.gizmoMode == 2) { viewModel.setGizmoMode(2) }
-                    Pill("🔄 Rotate", state.gizmoMode == 3) { viewModel.setGizmoMode(3) }
-                    Pill("🚫 Off", state.gizmoMode == 0) { viewModel.setGizmoMode(0) }
-                    Pill("🧲 Snap", state.snapEnabled) { viewModel.toggleSnap() }
-                    Pill("↩️", enabled = state.canUndo) { viewModel.undo() }
-                    Pill("↪️", enabled = state.canRedo) { viewModel.redo() }
-                    Pill("📜 Script") { showScript = true }
+                Box(Modifier.align(Alignment.TopEnd).padding(8.dp).padding(end = if (properties && floating) propsWidth.dp else 0.dp)) {
+                    ViewCube(info.getOrElse(4) { 0f }, info.getOrElse(5) { 0f }, viewModel::setView)
                 }
-                Box(Modifier.align(Alignment.BottomStart).padding(10.dp)) {
+                if (readout.isNotEmpty()) {
+                    Text(
+                        readout,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        modifier = Modifier.align(Alignment.TopCenter).padding(8.dp)
+                            .background(Color(0xDD15161C), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+                Box(Modifier.align(Alignment.BottomStart).padding(10.dp).padding(start = if (explorer && floating) explorerWidth.dp else 0.dp)) {
                     VirtualJoystickOverlay(onMove = { x, y ->
                         if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(x, y, 0f)
                     })
                 }
                 Column(
-                    Modifier.align(Alignment.BottomEnd).padding(10.dp),
+                    Modifier.align(Alignment.BottomEnd).padding(10.dp).padding(end = if (properties && floating) propsWidth.dp else 0.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Pill("⬆️") { if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, 0.65f) }
-                    Pill("⬇️") { if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, -0.65f) }
+                    listOf(Glyph.ChevronUp to 0.65f, Glyph.ChevronDown to -0.65f).forEach { (glyph, step) ->
+                        Box(
+                            Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xCC15161C))
+                                .clickable { if (NativeBridge.isLoaded) NativeBridge.nativeCameraMove(0f, 0f, step) },
+                            contentAlignment = Alignment.Center,
+                        ) { GlyphIcon(glyph, ObsidianColors.TextPrimary) }
+                    }
                 }
-                if (showScript) ScriptEditor(code, { code = it }, { showScript = false })
+                if (state.activeScript != null) {
+                    ScriptEditor(
+                        state.scripts,
+                        state.activeScript,
+                        viewModel::showScript,
+                        viewModel::closeScript,
+                        viewModel::editScript,
+                    ) {
+                        output = true
+                        viewModel.runScript(it)
+                    }
+                }
             }
 
-            if (state.showProperties) {
-                PanelHandle { dx ->
-                    propsWidth = (propsWidth - dx).coerceAtMost(360f)
-                    if (propsWidth < 140f) {
-                        propsWidth = 220f
-                        viewModel.toggleProperties()
-                    }
-                }
-                Column(
-                    Modifier.width(propsWidth.dp).fillMaxHeight()
-                        .background(ObsidianColors.Panel)
-                        .verticalScroll(rememberScrollState()).padding(8.dp),
+            if (explorer) {
+                Drawer(
+                    "Explorer", Glyph.Explorer, explorerWidth.dp, floating,
+                    onFloat = { floating = !floating },
+                    onClose = { explorer = false },
+                    onResize = { explorerWidth = (explorerWidth + it).coerceIn(150f, 360f) },
+                    isLeft = true,
+                    modifier = Modifier.align(Alignment.CenterStart),
                 ) {
-                    Title("⚙️ PROPERTIES")
-                    val part = state.selected
-                    if (part == null) {
-                        Text("Select an instance in Explorer.", color = ObsidianColors.TextMuted, fontSize = 12.sp)
-                    } else {
-                        Properties(part, viewModel)
-                    }
+                    ExplorerPanel(state.explorerNodes, selected?.id, viewModel::openNode)
+                }
+            }
+            if (properties) {
+                Drawer(
+                    "Properties", Glyph.Sliders, propsWidth.dp, floating,
+                    onFloat = { floating = !floating },
+                    onClose = { properties = false },
+                    onResize = { propsWidth = (propsWidth - it).coerceIn(170f, 380f) },
+                    isLeft = false,
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                ) {
+                    PropertiesPanel(selected, viewModel::applyPart)
                 }
             }
         }
 
-        if (state.showOutput) {
-            HorizontalDivider(color = ObsidianColors.Border)
-            Column(
-                Modifier.fillMaxWidth().height(90.dp)
-                    .background(ObsidianColors.Panel).padding(horizontal = 8.dp, vertical = 4.dp),
+        if (output) Output(state.logs, viewModel::clearLog)
+
+        HorizontalDivider(color = ObsidianColors.Border)
+        Row(
+            Modifier.fillMaxWidth().background(ObsidianColors.Panel).horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            listOf(
+                "${tools.getOrNull(state.gizmoMode)?.label ?: "Select"} tool",
+                "${if (selected == null) 0 else 1} selected",
+                "${info.getOrElse(0) { 0f }.toInt()} parts",
+                "Camera %.1f, %.1f, %.1f".format(info.getOrElse(1) { 0f }, info.getOrElse(2) { 0f }, info.getOrElse(3) { 0f }),
+                if (state.snapEnabled) "Snap on" else "Snap off",
+                state.gpuBackend,
+            ).forEach { Text(it, color = ObsidianColors.TextMuted, fontSize = 11.sp, maxLines = 1) }
+            Box(Modifier.clickable { output = !output }.padding(4.dp)) {
+                GlyphIcon(Glyph.Terminal, ObsidianColors.TextMuted, size = 16.dp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SnapRow(
+    glyph: String,
+    value: String,
+    unit: String,
+    checked: Boolean,
+    onCheck: () -> Unit,
+    onValue: (String) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Box(
+            Modifier.size(16.dp).clip(RoundedCornerShape(4.dp))
+                .background(if (checked) ObsidianColors.Accent else ObsidianColors.Card)
+                .clickable(onClick = onCheck),
+        )
+        GlyphIcon(glyph, ObsidianColors.TextMuted, size = 14.dp)
+        StudioField(value, onValue, Modifier.width(54.dp).height(25.dp))
+        Text(unit, color = ObsidianColors.TextMuted, fontSize = 10.sp, modifier = Modifier.width(30.dp))
+    }
+}
+
+@Composable
+private fun Drawer(
+    title: String,
+    glyph: String,
+    width: Dp,
+    floating: Boolean,
+    onFloat: () -> Unit,
+    onClose: () -> Unit,
+    onResize: (Float) -> Unit,
+    isLeft: Boolean,
+    modifier: Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val density = LocalDensity.current
+    val drag = rememberDraggableState { px -> onResize(with(density) { px.toDp().value }) }
+    val handle: @Composable () -> Unit = {
+        Box(
+            Modifier.width(6.dp).fillMaxHeight().draggable(drag, Orientation.Horizontal),
+            contentAlignment = Alignment.Center,
+        ) { Box(Modifier.width(3.dp).height(28.dp).background(ObsidianColors.Border)) }
+    }
+    Row(modifier.fillMaxHeight().padding(vertical = if (floating) 8.dp else 0.dp)) {
+        if (!isLeft) handle()
+        Column(
+            Modifier.width(width).fillMaxHeight().clip(RoundedCornerShape(10.dp))
+                .background(if (floating) ObsidianColors.Panel.copy(alpha = 0.92f) else ObsidianColors.Panel),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().background(ObsidianColors.Card).padding(start = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("All", "Info", "Warn", "Error").forEach { level ->
-                        Pill(level, filter == level) { filter = level }
-                    }
+                GlyphIcon(glyph, ObsidianColors.TextPrimary, size = 14.dp)
+                Spacer(Modifier.width(7.dp))
+                Text(title, color = ObsidianColors.TextPrimary, fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                Box(Modifier.clickable(onClick = onFloat).padding(9.dp)) {
+                    GlyphIcon(Glyph.PopOut, if (floating) ObsidianColors.Accent else ObsidianColors.TextMuted, size = 14.dp)
                 }
-                LazyColumn(Modifier.fillMaxSize()) {
-                    items(state.logs.filter { filter == "All" || levelOf(it) == filter }) { line ->
-                        Text(
-                            line,
-                            color = when (levelOf(line)) {
-                                "Error" -> Color(0xFFFF6B6B)
-                                "Warn" -> Color(0xFFFFC857)
-                                else -> ObsidianColors.TextPrimary
-                            },
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                        )
-                    }
+                Box(Modifier.clickable(onClick = onClose).padding(9.dp)) {
+                    GlyphIcon(Glyph.Close, ObsidianColors.TextMuted, size = 14.dp)
                 }
+            }
+            content()
+        }
+        if (isLeft) handle()
+    }
+}
+
+@Composable
+private fun Output(logs: List<String>, onClear: () -> Unit) {
+    var filter by rememberSaveable { mutableStateOf("All") }
+    val shown = logs.filter { filter == "All" || levelOf(it) == filter }
+    val list = rememberLazyListState()
+    LaunchedEffect(shown.size) {
+        if (shown.isNotEmpty()) list.scrollToItem(shown.lastIndex)
+    }
+    HorizontalDivider(color = ObsidianColors.Border)
+    Column(Modifier.fillMaxWidth().height(100.dp).background(ObsidianColors.Panel).padding(horizontal = 8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("All", "Info", "Warn", "Error", "Clear").forEach { name ->
+                Text(
+                    name,
+                    color = if (name == filter) ObsidianColors.Accent else ObsidianColors.TextMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.clickable { if (name == "Clear") onClear() else filter = name }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+        LazyColumn(Modifier.fillMaxSize(), state = list) {
+            items(shown) { line ->
+                Text(
+                    line,
+                    color = when (levelOf(line)) {
+                        "Error" -> Color(0xFFFF6B6B)
+                        "Warn" -> Color(0xFFFFC857)
+                        else -> ObsidianColors.TextPrimary
+                    },
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                )
             }
         }
     }
@@ -207,168 +387,4 @@ private fun levelOf(line: String) = when {
     line.startsWith("[Error]") || line.contains("ERR:") -> "Error"
     line.startsWith("[Warn]") -> "Warn"
     else -> "Info"
-}
-
-private fun matches(node: ExplorerNodeDto, query: String): Boolean =
-    node.name.contains(query, ignoreCase = true) || node.children.any { matches(it, query) }
-
-private fun emojiFor(className: String) = when (className) {
-    "Workspace" -> "🌐"
-    "Players" -> "👥"
-    "Lighting" -> "💡"
-    "ReplicatedStorage" -> "📦"
-    "ServerScriptService", "Script" -> "📜"
-    "LocalScript" -> "📃"
-    "ModuleScript" -> "📘"
-    "ServerStorage" -> "🗄️"
-    "StarterGui", "ImageLabel" -> "🖼️"
-    "StarterPack" -> "🎒"
-    "StarterPlayer" -> "🎮"
-    "SoundService" -> "🔊"
-    "Sound" -> "🎵"
-    "Teams" -> "🚩"
-    "Chat", "TextChatService" -> "💬"
-    "Camera" -> "🎥"
-    "Terrain" -> "⛰️"
-    "Part" -> "🧱"
-    "SpawnLocation" -> "🏁"
-    "MeshPart" -> "🔷"
-    "WedgePart", "CornerWedgePart" -> "📐"
-    "Seat", "VehicleSeat" -> "💺"
-    "Model" -> "🧩"
-    "Folder" -> "📁"
-    "Tool" -> "🔧"
-    "Humanoid" -> "🧍"
-    "Decal", "Texture" -> "🎨"
-    "PointLight", "SpotLight", "SurfaceLight" -> "🔦"
-    "ParticleEmitter" -> "✨"
-    "RemoteEvent", "RemoteFunction" -> "⚡"
-    "ScreenGui" -> "🖥️"
-    "Frame" -> "🔲"
-    "TextLabel", "TextBox" -> "🔤"
-    "TextButton", "ImageButton" -> "🔘"
-    else -> "📄"
-}
-
-@Composable
-private fun PanelHandle(onDrag: (Float) -> Unit) {
-    val density = LocalDensity.current
-    val drag = rememberDraggableState { px -> onDrag(with(density) { px.toDp().value }) }
-    Box(
-        Modifier.width(6.dp).fillMaxHeight()
-            .background(ObsidianColors.Border)
-            .draggable(drag, Orientation.Horizontal),
-    )
-}
-
-@Composable
-private fun Title(text: String) {
-    Text(text, color = ObsidianColors.TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-    Spacer(Modifier.height(8.dp))
-}
-
-@Composable
-private fun Pill(label: String, active: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
-    Text(
-        label,
-        color = if (enabled) ObsidianColors.TextPrimary else ObsidianColors.TextMuted,
-        fontSize = 11.sp,
-        modifier = Modifier
-            .background(if (active) ObsidianColors.Accent else Color(0xCC111319), RoundedCornerShape(8.dp))
-            .border(1.dp, ObsidianColors.Border, RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
-    )
-}
-
-@Composable
-private fun ExplorerRow(
-    node: ExplorerNodeDto,
-    depth: Int,
-    query: String,
-    selectedId: String?,
-    onSelect: (String) -> Unit,
-) {
-    Text(
-        "${emojiFor(node.className)}  ${node.name}",
-        color = ObsidianColors.TextPrimary,
-        fontSize = 12.sp,
-        modifier = Modifier.fillMaxWidth()
-            .background(
-                if (node.id == selectedId) ObsidianColors.Accent.copy(alpha = 0.24f) else Color.Transparent,
-                RoundedCornerShape(6.dp),
-            )
-            .clickable { onSelect(node.id) }
-            .padding(start = (6 + depth * 12).dp, top = 4.dp, bottom = 4.dp),
-    )
-    node.children.filter { matches(it, query) }
-        .forEach { ExplorerRow(it, depth + 1, query, selectedId, onSelect) }
-}
-
-@Composable
-private fun Properties(part: PartInspectorDto, viewModel: StudioViewModel) {
-    var name by remember(part) { mutableStateOf(part.name) }
-    val pos = remember(part) { List(3) { mutableStateOf(part.position.getOrElse(it) { 0f }.toString()) } }
-    val size = remember(part) { List(3) { mutableStateOf(part.size.getOrElse(it) { 4f }.toString()) } }
-    var anchored by remember(part) { mutableStateOf(part.anchored) }
-    var hex by remember(part) {
-        mutableStateOf(
-            List(3) { (part.color.getOrElse(it) { 0.64f } * 255).toInt().coerceIn(0, 255) }
-                .joinToString("") { "%02X".format(it) },
-        )
-    }
-
-    OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
-    listOf("Position" to pos, "Size" to size).forEach { (label, values) ->
-        Text("$label (X, Y, Z)", color = ObsidianColors.TextMuted, fontSize = 11.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            values.forEach { v ->
-                OutlinedTextField(v.value, { v.value = it }, singleLine = true, modifier = Modifier.weight(1f))
-            }
-        }
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(anchored, { anchored = it })
-        Text("⚓ Anchored", color = ObsidianColors.TextPrimary, fontSize = 12.sp)
-    }
-
-    Text("🎨 Color", color = ObsidianColors.TextMuted, fontSize = 11.sp)
-    Row(
-        Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        listOf("A3ABB8", "E74C3C", "F39C12", "F1C40F", "2ECC71", "3498DB", "9B59B6", "FFFFFF", "222222")
-            .forEach { swatch ->
-                Box(
-                    Modifier.size(28.dp)
-                        .background(Color(0xFF000000 or swatch.toLong(16)), RoundedCornerShape(14.dp))
-                        .border(1.dp, ObsidianColors.Border, RoundedCornerShape(14.dp))
-                        .clickable { hex = swatch },
-                )
-            }
-    }
-    OutlinedTextField(hex, { hex = it.take(6) }, label = { Text("Hex") }, singleLine = true)
-
-    Button(
-        onClick = {
-            val rgb = hex.takeIf { it.length == 6 }?.toIntOrNull(16)
-            fun channel(i: Int, shift: Int) =
-                rgb?.let { ((it shr shift) and 255) / 255f } ?: part.color.getOrElse(i) { 0.64f }
-            fun num(s: MutableState<String>, fallback: Float) = s.value.toFloatOrNull() ?: fallback
-            if (NativeBridge.isLoaded) {
-                val ok = NativeBridge.nativeUpdateSelected(
-                    name = name,
-                    px = num(pos[0], 0f), py = num(pos[1], 0f), pz = num(pos[2], 0f),
-                    sx = num(size[0], 4f), sy = num(size[1], 4f), sz = num(size[2], 4f),
-                    cr = channel(0, 16), cg = channel(1, 8), cb = channel(2, 0),
-                    anchored = anchored,
-                )
-                if (ok) {
-                    viewModel.appendLog("[Properties] Updated $name.")
-                    viewModel.refreshFromEngine()
-                }
-            }
-        },
-        modifier = Modifier.fillMaxWidth(),
-    ) { Text("✅ Apply Changes") }
 }

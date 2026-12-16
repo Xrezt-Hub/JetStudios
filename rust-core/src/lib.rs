@@ -3,6 +3,8 @@
 pub mod gizmo;
 pub mod renderer;
 pub mod scene;
+pub mod script;
+pub mod templates;
 
 use crate::gizmo::GizmoMode;
 use crate::renderer::{CameraState, ViewportRenderer};
@@ -11,9 +13,7 @@ use glam::{Vec2, Vec3};
 use rbx_dom_weak::types::Ref;
 use std::sync::{Mutex, OnceLock};
 
-const MOVE_SNAP: f32 = 1.0; // studs
 const SCALE_SNAP: f32 = 1.0; // studs
-const ROTATE_SNAP: f32 = std::f32::consts::PI / 12.0; // 15 degrees
 const PICK_RADIUS_PX: f32 = 48.0;
 
 struct DragSession {
@@ -22,6 +22,7 @@ struct DragSession {
     accum: f32,
     target: Ref,
     start: PartState,
+    readout: String,
 }
 
 struct EngineState {
@@ -30,6 +31,8 @@ struct EngineState {
     renderer: Option<ViewportRenderer>,
     gizmo_mode: GizmoMode,
     snap: bool,
+    move_step: f32,
+    rotate_step: f32,
     drag: Option<DragSession>,
     #[cfg(target_os = "android")]
     native_window: *mut ndk_sys::ANativeWindow,
@@ -90,6 +93,7 @@ impl EngineState {
             accum: 0.0,
             target,
             start,
+            readout: String::new(),
         });
         true
     }
@@ -99,6 +103,7 @@ impl EngineState {
         let Some((center, axes, scale)) = self.gizmo_frame() else { return };
         let vp = self.camera.view_proj(w / h.max(1.0));
         let snap = self.snap;
+        let (move_step, rotate_step) = (self.move_step, self.rotate_step);
         let Some(drag) = self.drag.as_mut() else { return };
 
         let amount = gizmo::drag_amount(
@@ -117,23 +122,37 @@ impl EngineState {
         let mut s = drag.start.clone();
         match drag.mode {
             GizmoMode::Move => {
-                let v = if snap { snap_to(drag.accum, MOVE_SNAP) } else { drag.accum };
+                let v = if snap { snap_to(drag.accum, move_step) } else { drag.accum };
                 let p = Vec3::from(s.position) + axes[drag.axis] * v;
                 s.position = p.to_array();
+                drag.readout = format!("Move {} {v:+.2} studs", ["X", "Y", "Z"][drag.axis]);
             }
             GizmoMode::Scale => {
                 let raw = drag.accum * 2.0;
                 let v = if snap { snap_to(raw, SCALE_SNAP) } else { raw };
                 s.size[drag.axis] = (s.size[drag.axis] + v).max(0.1);
+                drag.readout = format!("Size {} {:.2} studs", ["X", "Y", "Z"][drag.axis], s.size[drag.axis]);
             }
             GizmoMode::Rotate => {
-                let a = if snap { snap_to(drag.accum, ROTATE_SNAP) } else { drag.accum };
+                let a = if snap { snap_to(drag.accum, rotate_step) } else { drag.accum };
                 s.orientation = scene::rotate_orientation(&s.orientation, axes[drag.axis], a);
+                drag.readout = format!("Rotate {} {:+.1}°", ["X", "Y", "Z"][drag.axis], a.to_degrees());
             }
             GizmoMode::None => return,
         }
         let target = drag.target;
         self.doc.apply_state(target, &s);
+    }
+
+    /// World-space ray under a screen point.
+    fn screen_ray(&self, x: f32, y: f32) -> Option<(Vec3, Vec3)> {
+        let (w, h) = self.viewport()?;
+        let inv = self.camera.view_proj(w / h.max(1.0)).inverse();
+        let ndc_x = x / w * 2.0 - 1.0;
+        let ndc_y = 1.0 - y / h * 2.0;
+        let near = inv.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+        let far = inv.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        Some((near, (far - near).normalize_or_zero()))
     }
 
     fn gizmo_end(&mut self) {
@@ -161,6 +180,8 @@ fn engine() -> &'static Mutex<EngineState> {
             renderer: None,
             gizmo_mode: GizmoMode::Move,
             snap: true,
+            move_step: 1.0,
+            rotate_step: std::f32::consts::PI / 12.0,
             drag: None,
             #[cfg(target_os = "android")]
             native_window: std::ptr::null_mut(),
@@ -369,6 +390,7 @@ mod android_jni {
         cg: jfloat,
         cb: jfloat,
         anchored: jboolean,
+        material: jint,
     ) -> jboolean {
         let part_name: String = env.get_string(&name).map(Into::into).unwrap_or_default();
         let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
@@ -378,6 +400,7 @@ mod android_jni {
             [sx, sy, sz],
             [cr, cg, cb],
             anchored != 0,
+            material.max(0) as u32,
         );
         u8::from(ok)
     }
@@ -507,6 +530,159 @@ mod android_jni {
             flags |= 2;
         }
         flags
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeNewFromTemplate(
+        mut env: JNIEnv,
+        _class: JClass,
+        id: JString,
+    ) {
+        let id: String = env.get_string(&id).map(Into::into).unwrap_or_default();
+        let doc = crate::templates::build(&id);
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        st.doc = doc;
+        st.drag = None;
+        st.camera = CameraState::default();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeDeleteSelected(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jboolean {
+        u8::from(engine().lock().unwrap_or_else(|e| e.into_inner()).doc.delete_selected())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeDuplicateSelected(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jboolean {
+        u8::from(engine().lock().unwrap_or_else(|e| e.into_inner()).doc.duplicate_selected())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativePick(
+        _env: JNIEnv,
+        _class: JClass,
+        x: jfloat,
+        y: jfloat,
+    ) -> jboolean {
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        let Some((origin, dir)) = st.screen_ray(x, y) else { return 0 };
+        u8::from(st.doc.pick(origin, dir))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeDragReadout(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        let text = st.drag.as_ref().map(|d| d.readout.clone()).unwrap_or_default();
+        make_jstring(&env, &text)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeSetSnapSteps(
+        _env: JNIEnv,
+        _class: JClass,
+        move_studs: jfloat,
+        rotate_degrees: jfloat,
+    ) {
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        st.move_step = move_studs.max(0.01);
+        st.rotate_step = rotate_degrees.max(0.1).to_radians();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeCreateScript(
+        mut env: JNIEnv,
+        _class: JClass,
+        class: JString,
+    ) -> jstring {
+        let class: String = env.get_string(&class).map(Into::into).unwrap_or_default();
+        let id = engine().lock().unwrap_or_else(|e| e.into_inner()).doc.create_script(&class);
+        make_jstring(&env, &id)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeGetScriptSource(
+        mut env: JNIEnv,
+        _class: JClass,
+        id: JString,
+    ) -> jstring {
+        let id: String = env.get_string(&id).map(Into::into).unwrap_or_default();
+        let source = engine().lock().unwrap_or_else(|e| e.into_inner()).doc.script_source(&id).unwrap_or_default();
+        make_jstring(&env, &source)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeSetScriptSource(
+        mut env: JNIEnv,
+        _class: JClass,
+        id: JString,
+        source: JString,
+    ) -> jboolean {
+        let id: String = env.get_string(&id).map(Into::into).unwrap_or_default();
+        let source: String = env.get_string(&source).map(Into::into).unwrap_or_default();
+        u8::from(engine().lock().unwrap_or_else(|e| e.into_inner()).doc.set_script_source(&id, source))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeRunLuau(
+        mut env: JNIEnv,
+        _class: JClass,
+        source: JString,
+    ) -> jstring {
+        let source: String = env.get_string(&source).map(Into::into).unwrap_or_default();
+        // The engine lock is not held, so the viewport keeps rendering.
+        make_jstring(&env, &crate::script::run(&source).join("\n"))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeRunAllScripts(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let scripts = engine().lock().unwrap_or_else(|e| e.into_inner()).doc.runnable_scripts();
+        let mut out = Vec::new();
+        for (name, source) in scripts {
+            out.push(format!("[Luau] Running {name}"));
+            out.extend(crate::script::run(&source));
+        }
+        make_jstring(&env, &out.join("\n"))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeSceneInfo(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        let c = &st.camera;
+        let text = format!(
+            "{},{},{},{},{},{}",
+            st.doc.collect_render_parts().len(),
+            c.pos.x, c.pos.y, c.pos.z, c.yaw, c.pitch
+        );
+        make_jstring(&env, &text)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeSetView(
+        _env: JNIEnv,
+        _class: JClass,
+        yaw: jfloat,
+        pitch: jfloat,
+    ) {
+        // Orbit to the requested angle, keeping the distance to the origin.
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        let distance = st.camera.pos.length().max(10.0);
+        st.camera.yaw = yaw;
+        st.camera.pitch = pitch.clamp(-1.45, 1.45);
+        st.camera.pos = -st.camera.forward() * distance;
     }
 
     fn make_jstring(env: &JNIEnv, s: &str) -> jstring {

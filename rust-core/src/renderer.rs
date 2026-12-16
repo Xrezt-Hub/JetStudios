@@ -29,7 +29,8 @@ struct InstanceRaw {
     model: [[f32; 4]; 4],
     color: [f32; 4],
     selected: f32,
-    _pad: [f32; 3],
+    material: f32,
+    _pad: [f32; 2],
 }
 
 #[repr(C)]
@@ -341,7 +342,13 @@ impl ViewportRenderer {
                 model: p.transform.to_cols_array_2d(),
                 color: p.color,
                 selected: if p.selected { 1.0 } else { 0.0 },
-                _pad: [0.0; 3],
+                material: match p.material {
+                    272 => 0.0,  // Smooth
+                    1088 => 2.0, // Metallic
+                    1312 => 3.0, // Matte
+                    _ => 1.0,    // Studded (Plastic)
+                },
+                _pad: [0.0; 2],
             })
             .collect();
         let instance_buffer = (!instances.is_empty()).then(|| {
@@ -383,9 +390,9 @@ impl ViewportRenderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.07,
-                            g: 0.10,
-                            b: 0.16,
+                            r: 0.23,
+                            g: 0.48,
+                            b: 0.66,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -459,9 +466,9 @@ fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 }
 
 fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+    const ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
         2 => Float32x4, 3 => Float32x4, 4 => Float32x4,
-        5 => Float32x4, 6 => Float32x4, 7 => Float32
+        5 => Float32x4, 6 => Float32x4, 7 => Float32, 8 => Float32
     ];
     wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<InstanceRaw>() as wgpu::BufferAddress,
@@ -487,7 +494,7 @@ fn build_grid_and_axes() -> Vec<LineVertex> {
         out.push(LineVertex { pos: a, color });
         out.push(LineVertex { pos: b, color });
     };
-    let grid = [0.55, 0.62, 0.75, 0.35];
+    let grid = [0.80, 0.83, 0.88, 0.30];
     for i in -32..=32 {
         let p = i as f32 * 4.0;
         line([p, 0.0, -128.0], [p, 0.0, 128.0], grid);
