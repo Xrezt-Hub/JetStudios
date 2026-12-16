@@ -1,22 +1,149 @@
 //! JetStudios Rust Core — JNI bridge for Kotlin Jetpack Compose + `wgpu` viewport.
 
+pub mod gizmo;
 pub mod renderer;
 pub mod scene;
 
+use crate::gizmo::GizmoMode;
 use crate::renderer::{CameraState, ViewportRenderer};
-use crate::scene::PlaceDocument;
-use glam::Vec3;
+use crate::scene::{PartState, PlaceDocument};
+use glam::{Vec2, Vec3};
+use rbx_dom_weak::types::Ref;
 use std::sync::{Mutex, OnceLock};
+
+const MOVE_SNAP: f32 = 1.0; // studs
+const SCALE_SNAP: f32 = 1.0; // studs
+const ROTATE_SNAP: f32 = std::f32::consts::PI / 12.0; // 15 degrees
+const PICK_RADIUS_PX: f32 = 48.0;
+
+struct DragSession {
+    axis: usize,
+    mode: GizmoMode,
+    accum: f32,
+    target: Ref,
+    start: PartState,
+}
 
 struct EngineState {
     doc: PlaceDocument,
     camera: CameraState,
     renderer: Option<ViewportRenderer>,
+    gizmo_mode: GizmoMode,
+    snap: bool,
+    drag: Option<DragSession>,
     #[cfg(target_os = "android")]
     native_window: *mut ndk_sys::ANativeWindow,
 }
 
 unsafe impl Send for EngineState {}
+
+fn snap_to(v: f32, step: f32) -> f32 {
+    (v / step).round() * step
+}
+
+impl EngineState {
+    fn viewport(&self) -> Option<(f32, f32)> {
+        self.renderer.as_ref().map(|r| {
+            let (w, h) = r.size();
+            (w as f32, h as f32)
+        })
+    }
+
+    /// Gizmo center, world-space axes and on-screen-constant scale for the selected part.
+    fn gizmo_frame(&self) -> Option<(Vec3, [Vec3; 3], f32)> {
+        if self.gizmo_mode == GizmoMode::None {
+            return None;
+        }
+        let (center, rot) = self.doc.selected_frame()?;
+        let axes = if self.gizmo_mode == GizmoMode::Scale {
+            [rot.x_axis, rot.y_axis, rot.z_axis] // local axes
+        } else {
+            [Vec3::X, Vec3::Y, Vec3::Z] // global axes
+        };
+        let dist = (center - self.camera.pos).length().max(1.0);
+        let scale = (dist * 0.16).max(0.6);
+        Some((center, axes, scale))
+    }
+
+    fn gizmo_begin(&mut self, x: f32, y: f32) -> bool {
+        let Some((w, h)) = self.viewport() else { return false };
+        let Some((center, axes, scale)) = self.gizmo_frame() else { return false };
+        let vp = self.camera.view_proj(w / h.max(1.0));
+        let Some(axis) = gizmo::pick_axis(
+            self.gizmo_mode,
+            &vp,
+            w,
+            h,
+            center,
+            &axes,
+            scale,
+            Vec2::new(x, y),
+            PICK_RADIUS_PX,
+        ) else {
+            return false;
+        };
+        let Some(target) = self.doc.selected else { return false };
+        let Some(start) = self.doc.capture_state(target) else { return false };
+        self.drag = Some(DragSession {
+            axis,
+            mode: self.gizmo_mode,
+            accum: 0.0,
+            target,
+            start,
+        });
+        true
+    }
+
+    fn gizmo_drag(&mut self, dx: f32, dy: f32) {
+        let Some((w, h)) = self.viewport() else { return };
+        let Some((center, axes, scale)) = self.gizmo_frame() else { return };
+        let vp = self.camera.view_proj(w / h.max(1.0));
+        let snap = self.snap;
+        let Some(drag) = self.drag.as_mut() else { return };
+
+        let amount = gizmo::drag_amount(
+            drag.mode,
+            &vp,
+            w,
+            h,
+            center,
+            &axes,
+            scale,
+            drag.axis,
+            Vec2::new(dx, dy),
+        );
+        drag.accum += amount;
+
+        let mut s = drag.start.clone();
+        match drag.mode {
+            GizmoMode::Move => {
+                let v = if snap { snap_to(drag.accum, MOVE_SNAP) } else { drag.accum };
+                let p = Vec3::from(s.position) + axes[drag.axis] * v;
+                s.position = p.to_array();
+            }
+            GizmoMode::Scale => {
+                let raw = drag.accum * 2.0;
+                let v = if snap { snap_to(raw, SCALE_SNAP) } else { raw };
+                s.size[drag.axis] = (s.size[drag.axis] + v).max(0.1);
+            }
+            GizmoMode::Rotate => {
+                let a = if snap { snap_to(drag.accum, ROTATE_SNAP) } else { drag.accum };
+                s.orientation = scene::rotate_orientation(&s.orientation, axes[drag.axis], a);
+            }
+            GizmoMode::None => return,
+        }
+        let target = drag.target;
+        self.doc.apply_state(target, &s);
+    }
+
+    fn gizmo_end(&mut self) {
+        if let Some(d) = self.drag.take() {
+            if let Some(after) = self.doc.capture_state(d.target) {
+                self.doc.record_edit(d.target, d.start, after);
+            }
+        }
+    }
+}
 
 static ENGINE: OnceLock<Mutex<EngineState>> = OnceLock::new();
 
@@ -32,6 +159,9 @@ fn engine() -> &'static Mutex<EngineState> {
             doc: PlaceDocument::default_baseplate(),
             camera: CameraState::default(),
             renderer: None,
+            gizmo_mode: GizmoMode::Move,
+            snap: true,
+            drag: None,
             #[cfg(target_os = "android")]
             native_window: std::ptr::null_mut(),
         })
@@ -127,8 +257,15 @@ mod android_jni {
             pitch: st.camera.pitch,
             fov_deg: st.camera.fov_deg,
         };
+        let gizmo_verts = match st.gizmo_frame() {
+            Some((center, axes, scale)) => {
+                let active = st.drag.as_ref().map(|d| d.axis as i32).unwrap_or(-1);
+                gizmo::build_gizmo(st.gizmo_mode, center, &axes, scale, active)
+            }
+            None => Vec::new(),
+        };
         if let Some(r) = st.renderer.as_mut() {
-            if let Err(e) = r.render(&cam, &parts) {
+            if let Err(e) = r.render(&cam, &parts, &gizmo_verts) {
                 log::warn!("Render frame skipped: {e}");
             }
         }
@@ -263,6 +400,7 @@ mod android_jni {
             Ok(doc) => {
                 let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
                 st.doc = doc;
+                st.drag = None; // new document = fresh undo history
                 make_jstring(&env, "OK")
             }
             Err(e) => make_jstring(&env, &format!("ERR:{e}")),
@@ -280,6 +418,95 @@ mod android_jni {
         env.byte_array_from_slice(&bytes)
             .map(|a| a.into_raw())
             .unwrap_or(std::ptr::null_mut())
+    }
+
+    // ----- Gizmos + undo/redo -----
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeSetGizmoMode(
+        _env: JNIEnv,
+        _class: JClass,
+        mode: jint,
+    ) {
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        st.gizmo_mode = GizmoMode::from_i32(mode);
+        st.drag = None;
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeSetSnap(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: jboolean,
+    ) {
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        st.snap = enabled != 0;
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeGizmoBegin(
+        _env: JNIEnv,
+        _class: JClass,
+        x: jfloat,
+        y: jfloat,
+    ) -> jboolean {
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        u8::from(st.gizmo_begin(x, y))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeGizmoDrag(
+        _env: JNIEnv,
+        _class: JClass,
+        dx: jfloat,
+        dy: jfloat,
+    ) {
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        st.gizmo_drag(dx, dy);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeGizmoEnd(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        st.gizmo_end();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeUndo(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jboolean {
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        u8::from(st.doc.undo())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeRedo(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jboolean {
+        let mut st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        u8::from(st.doc.redo())
+    }
+
+    /// Bit 0 = can undo, bit 1 = can redo.
+    #[no_mangle]
+    pub extern "system" fn Java_com_jetstudios_app_engine_NativeBridge_nativeHistoryFlags(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jint {
+        let st = engine().lock().unwrap_or_else(|e| e.into_inner());
+        let mut flags = 0;
+        if st.doc.can_undo() {
+            flags |= 1;
+        }
+        if st.doc.can_redo() {
+            flags |= 2;
+        }
+        flags
     }
 
     fn make_jstring(env: &JNIEnv, s: &str) -> jstring {
