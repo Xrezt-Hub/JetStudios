@@ -6,8 +6,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
-/// Max gizmo vertices uploaded per frame (rotate gizmo is the largest at ~4300).
 const GIZMO_MAX_VERTS: usize = 8192;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -49,12 +49,7 @@ pub struct CameraState {
 
 impl Default for CameraState {
     fn default() -> Self {
-        Self {
-            pos: Vec3::new(24.0, 16.0, 28.0),
-            yaw: -2.35,
-            pitch: -0.42,
-            fov_deg: 65.0,
-        }
+        Self { pos: Vec3::new(24.0, 16.0, 28.0), yaw: -2.35, pitch: -0.42, fov_deg: 65.0 }
     }
 }
 
@@ -121,25 +116,20 @@ impl ViewportRenderer {
     ) -> Result<Self, String> {
         let width = width.max(1);
         let height = height.max(1);
-
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             ..Default::default()
         });
-
         let surface = unsafe { instance.create_surface_unsafe(window_target) }
             .map_err(|e| format!("Failed to create wgpu surface: {e}"))?;
-
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
         .ok_or_else(|| "No compatible Vulkan/GLES GPU adapter found.".to_string())?;
-
         let info = adapter.get_info();
         let backend_name = format!("{:?} ({})", info.backend, info.name);
-
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("JetStudios Device"),
@@ -151,20 +141,12 @@ impl ViewportRenderer {
             None,
         ))
         .map_err(|e| format!("Failed to create wgpu device: {e}"))?;
-
-        // Never panic on mobile GPU driver hiccups
         device.on_uncaptured_error(Box::new(|err| {
             log::error!("JetStudios wgpu uncaptured error: {err}");
         }));
 
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
-
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -176,20 +158,14 @@ impl ViewportRenderer {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
-
         let depth_view = create_depth_view(&device, width, height);
 
-        let camera_uniform = CameraUniform {
-            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-            camera_pos: [0.0, 10.0, 20.0, 1.0],
-            sun_dir: [0.45, 0.82, 0.35, 0.0],
-        };
-        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Camera Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[camera_uniform]),
+            size: std::mem::size_of::<CameraUniform>() as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-
         let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Camera BGL"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -203,7 +179,6 @@ impl ViewportRenderer {
                 count: None,
             }],
         });
-
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Camera BindGroup"),
             layout: &camera_bgl,
@@ -214,172 +189,75 @@ impl ViewportRenderer {
         });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JetStudios Viewport Shader"),
+            label: Some("Viewport Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/viewport.wgsl").into()),
         });
-
         let gizmo_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JetStudios Gizmo Shader"),
+            label: Some("Gizmo Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/gizmo.wgsl").into()),
         });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Viewport Pipeline Layout"),
             bind_group_layouts: &[&camera_bgl],
             push_constant_ranges: &[],
         });
 
-        let depth_format = wgpu::TextureFormat::Depth24Plus;
+        use wgpu::CompareFunction as Cmp;
+        use wgpu::PrimitiveTopology as Topo;
+        let make = |module: &wgpu::ShaderModule,
+                    vs: &str,
+                    fs: &str,
+                    buffers: &[wgpu::VertexBufferLayout<'static>],
+                    topology: Topo,
+                    cull: Option<wgpu::Face>,
+                    depth_write: bool,
+                    compare: Cmp| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(vs),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some(vs),
+                    buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(fs),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    cull_mode: cull,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: depth_write,
+                    depth_compare: compare,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
 
-        // --- Main lit-cube pipeline -------------------------------------------------
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Viewport Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[vertex_layout(), instance_layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                front_face: wgpu::FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        // --- Selection outline pipeline (inverted hull, front faces culled) ---------
-        let outline_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Selection Outline Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_outline"),
-                buffers: &[vertex_layout(), instance_layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_outline"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Front),
-                front_face: wgpu::FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        // --- Grid + axes line pipeline ---------------------------------------------
-        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Grid Line Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_line"),
-                buffers: &[line_vertex_layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_line"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        // --- Gizmo overlay pipeline (always on top, no depth write) -----------------
-        let gizmo_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Gizmo Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &gizmo_shader,
-                entry_point: Some("vs_gizmo"),
-                buffers: &[gizmo_vertex_layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &gizmo_shader,
-                entry_point: Some("fs_gizmo"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::Always,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let cube = [vertex_layout(), instance_layout()];
+        let pipeline = make(&shader, "vs_main", "fs_main", &cube, Topo::TriangleList,
+            Some(wgpu::Face::Back), true, Cmp::Less);
+        let outline_pipeline = make(&shader, "vs_outline", "fs_outline", &cube, Topo::TriangleList,
+            Some(wgpu::Face::Front), true, Cmp::Less);
+        let line_pipeline = make(&shader, "vs_line", "fs_line", &[colored_layout()], Topo::LineList,
+            None, false, Cmp::LessEqual);
+        let gizmo_pipeline = make(&gizmo_shader, "vs_gizmo", "fs_gizmo", &[colored_layout()],
+            Topo::TriangleList, None, false, Cmp::Always);
 
         let (verts, indices) = unit_cube_geometry();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -392,14 +270,12 @@ impl ViewportRenderer {
             contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-
-        let line_verts = build_grid_and_axes();
+        let lines = build_grid_and_axes();
         let line_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Grid + Axes VB"),
-            contents: bytemuck::cast_slice(&line_verts),
+            contents: bytemuck::cast_slice(&lines),
             usage: wgpu::BufferUsages::VERTEX,
         });
-
         let gizmo_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Gizmo VB"),
             size: (GIZMO_MAX_VERTS * std::mem::size_of::<GizmoVertex>()) as wgpu::BufferAddress,
@@ -423,13 +299,12 @@ impl ViewportRenderer {
             index_buffer,
             num_indices: indices.len() as u32,
             line_buffer,
-            line_count: line_verts.len() as u32,
+            line_count: lines.len() as u32,
             gizmo_buffer,
             backend_name,
         })
     }
 
-    /// Current surface size in pixels.
     pub fn size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
     }
@@ -458,8 +333,7 @@ impl ViewportRenderer {
             camera_pos: [camera.pos.x, camera.pos.y, camera.pos.z, 1.0],
             sun_dir: [0.45, 0.82, 0.35, 0.0],
         };
-        self.queue
-            .write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&[uniform]));
+        self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&[uniform]));
 
         let instances: Vec<InstanceRaw> = parts
             .iter()
@@ -470,23 +344,14 @@ impl ViewportRenderer {
                 _pad: [0.0; 3],
             })
             .collect();
+        let instance_buffer = (!instances.is_empty()).then(|| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Part Instance Buffer"),
+                contents: bytemuck::cast_slice(&instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
 
-        let has_selection = parts.iter().any(|p| p.selected);
-
-        let instance_buffer = if !instances.is_empty() {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Part Instance Buffer"),
-                        contents: bytemuck::cast_slice(&instances),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        } else {
-            None
-        };
-
-        // Gizmo geometry: whole triangles only, capped to the buffer size.
         let mut gizmo_count = gizmo.len().min(GIZMO_MAX_VERTS);
         gizmo_count -= gizmo_count % 3;
         if gizmo_count > 0 {
@@ -505,15 +370,10 @@ impl ViewportRenderer {
             }
             Err(e) => return Err(format!("Surface error: {e}")),
         };
-
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Viewport Encoder"),
-            });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -542,5 +402,120 @@ impl ViewportRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
 
-      
+            if let Some(ref instances_vb) = instance_buffer {
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.set_vertex_buffer(1, instances_vb.slice(..));
+                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                let count = instances.len() as u32;
+                pass.set_pipeline(&self.pipeline);
+                pass.draw_indexed(0..self.num_indices, 0, 0..count);
+                if parts.iter().any(|p| p.selected) {
+                    pass.set_pipeline(&self.outline_pipeline);
+                    pass.draw_indexed(0..self.num_indices, 0, 0..count);
+                }
+            }
+
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_vertex_buffer(0, self.line_buffer.slice(..));
+            pass.draw(0..self.line_count, 0..1);
+
+            if gizmo_count > 0 {
+                pass.set_pipeline(&self.gizmo_pipeline);
+                pass.set_vertex_buffer(0, self.gizmo_buffer.slice(..));
+                pass.draw(0..gizmo_count as u32, 0..1);
+            }
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        frame.present();
+        Ok(())
+    }
+}
+
+fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Depth Texture"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRS,
+    }
+}
+
+fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+        2 => Float32x4, 3 => Float32x4, 4 => Float32x4,
+        5 => Float32x4, 6 => Float32x4, 7 => Float32
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<InstanceRaw>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRS,
+    }
+}
+
+/// Position + color, shared by the grid lines and the gizmo.
+fn colored_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<LineVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRS,
+    }
+}
+
+fn build_grid_and_axes() -> Vec<LineVertex> {
+    let mut out = Vec::new();
+    let mut line = |a: [f32; 3], b: [f32; 3], color: [f32; 4]| {
+        out.push(LineVertex { pos: a, color });
+        out.push(LineVertex { pos: b, color });
+    };
+    let grid = [0.55, 0.62, 0.75, 0.35];
+    for i in -32..=32 {
+        let p = i as f32 * 4.0;
+        line([p, 0.0, -128.0], [p, 0.0, 128.0], grid);
+        line([-128.0, 0.0, p], [128.0, 0.0, p], grid);
+    }
+    line([0.0, 0.02, 0.0], [24.0, 0.02, 0.0], [0.95, 0.25, 0.25, 1.0]);
+    line([0.0, 0.0, 0.0], [0.0, 24.0, 0.0], [0.30, 0.90, 0.35, 1.0]);
+    line([0.0, 0.02, 0.0], [0.0, 0.02, 24.0], [0.25, 0.45, 1.00, 1.0]);
+    out
+}
+
+fn unit_cube_geometry() -> (Vec<Vertex>, Vec<u16>) {
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        ([0.0, 1.0, 0.0], [[-0.5, 0.5, -0.5], [-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5]]),
+        ([0.0, -1.0, 0.0], [[-0.5, -0.5, 0.5], [-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5]]),
+        ([0.0, 0.0, 1.0], [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]]),
+        ([0.0, 0.0, -1.0], [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]]),
+        ([1.0, 0.0, 0.0], [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5]]),
+        ([-1.0, 0.0, 0.0], [[-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5]]),
+    ];
+    let mut verts = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (i, (normal, corners)) in faces.iter().enumerate() {
+        let base = (i * 4) as u16;
+        for pos in corners {
+            verts.push(Vertex { pos: *pos, normal: *normal });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (verts, indices)
+}
