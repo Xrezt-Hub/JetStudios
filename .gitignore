@@ -1,0 +1,28 @@
+# Android / Gradle
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.keystore
+*.jks
+.idea/
+*.iml
+
+# Rust / Cargo
+target/
+rust-core/target/
+app/src/main/jniLibs/**/*.so
+
+# Node / Cloudflare Workers
+mcp-relay/node_modules/
+mcp-relay/.wrangler/
+mcp-relay/dist/
+.dev.vars
+
+# OS
+.DS_Store
+Thumbs.db

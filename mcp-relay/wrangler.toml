@@ -1,0 +1,14 @@
+name = "ro-studio"
+main = "src/worker.ts"
+compatibility_date = "2026-12-15"
+workers_dev = true
+preview_urls = false
+keep_vars = true
+
+[[kv_namespaces]]
+binding = "TUNNELS"
+id = "d9531fe396a6485ca4020a9d0f0044af"
+
+# Optional dashboard variables/secrets preserved via `keep_vars = true`:
+# - FORGE_MCP_URL    (defaults to https://azyjlkhpdgafuobyxoax.supabase.co/functions/v1/forgegui-mcp)
+# - FORGE_MCP_TOKEN  (leave unset when using per-user OAuth linking)
